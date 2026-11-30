@@ -466,7 +466,7 @@ public:
         srrhi::ClusterCounters m_Latest = {};
         bool m_bHasLatest = false;
     };
-    ClusterCountersReadback m_ClusterCountersReadback[2];
+    ClusterCountersReadback m_ClusterCountersReadback[Scene::kClusterBucketCount];
     bool m_bClusterCountersPanelOpen = false;
     int m_ForcedTextureMip = -1; // -1 = auto, 0-15 = forced mip level
     bool m_EnableAnimations = true;
@@ -524,6 +524,12 @@ public:
 
     // Environment Lighting settings
     bool m_EnableSky = true;
+
+    // Order-independent transparency for the transparent bucket (read by the transparent pass). Forward keeps the
+    // sorted forward blend; the OIT paths consume the layer cap and node-pool budget in later phases.
+    TransparentTechnique m_TransparentTechnique = TransparentTechnique::Forward;
+    int m_OitLayers = 8;
+    int m_OitPoolMiB = 128;
 
     // Effective sampler feedback state — see IsSamplerFeedbackEnabled().
     bool m_bSamplerFeedbackEnabled = false;

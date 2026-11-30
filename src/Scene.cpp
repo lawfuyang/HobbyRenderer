@@ -237,7 +237,7 @@ void Scene::FinalizeLoadedScene()
 	// Bounded per bucket rather than over the whole scene: each bucket owns its own traversal buffers, and the
 	// masked bucket is usually a small fraction of the opaque one, so a scene-wide bound would reserve that
 	// capacity a second time (see BasePassResources::DeclareResources for the trade-off this buys).
-	const BucketInfo* const bucketInfos[kClusterBucketCount] = { &m_OpaqueBucket, &m_MaskedBucket };
+	const BucketInfo* const bucketInfos[kClusterBucketCount] = { &m_OpaqueBucket, &m_MaskedBucket, &m_TransparentBucket };
 	m_MaxClusterTreeDepth = 0;
 	for (uint32_t bucket = 0; bucket < kClusterBucketCount; ++bucket)
 	{

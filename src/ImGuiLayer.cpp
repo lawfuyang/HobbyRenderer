@@ -131,6 +131,18 @@ void ImGuiLayer::UpdateFrame()
             ImGui::Checkbox("Enable Animations", &g_Renderer.m_EnableAnimations);
             ImGui::Checkbox("Enable RT Shadows", &g_Renderer.m_EnableRTShadows);
 
+            {
+                static const char* kTransparentModes[] = { "Forward (sorted)", "WBOIT", "List OIT" };
+                int transparentMode = static_cast<int>(g_Renderer.m_TransparentTechnique);
+                if (ImGui::Combo("Transparent", &transparentMode, kTransparentModes, IM_ARRAYSIZE(kTransparentModes)))
+                {
+                    g_Renderer.m_TransparentTechnique = static_cast<TransparentTechnique>(transparentMode);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Order-independent transparency for the transparent bucket. Forward is the current\n"
+                        "sorted blend; WBOIT and List OIT are the order-independent paths (later phases).");
+            }
+
             if (ImGui::TreeNode("Path Tracer"))
             {
                 int maxBounces = (int)g_Renderer.m_PathTracerMaxBounces;
@@ -266,10 +278,13 @@ void ImGuiLayer::UpdateFrame()
             }
             else
             {
-                for (uint32_t bucketIndex = 0; bucketIndex < 2; ++bucketIndex)
+                for (uint32_t bucketIndex = 0; bucketIndex < Scene::kClusterBucketCount; ++bucketIndex)
                 {
-                    const char* bucketName = bucketIndex == 0 ? "Opaque" : "Masked";
-                    const Scene::BucketInfo& bucket = bucketIndex == 0 ? scene.m_OpaqueBucket : scene.m_MaskedBucket;
+                    const char* bucketName = bucketIndex == Scene::kClusterBucketOpaque ? "Opaque"
+                                           : bucketIndex == Scene::kClusterBucketMasked ? "Masked" : "Transparent";
+                    const Scene::BucketInfo& bucket = bucketIndex == Scene::kClusterBucketOpaque ? scene.m_OpaqueBucket
+                                                   : bucketIndex == Scene::kClusterBucketMasked ? scene.m_MaskedBucket
+                                                   : scene.m_TransparentBucket;
 
                     // A bucket with no instances never runs a traversal, so its counters would stay on "waiting".
                     if (bucket.m_Count == 0)

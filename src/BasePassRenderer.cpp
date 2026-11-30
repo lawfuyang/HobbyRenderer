@@ -463,15 +463,19 @@ protected:
         data.SetFocalPixels(focalPixels);
         data.SetDisableCulling(Config::Get().m_ClusterDisableCulling ? 1u : 0u);
         data.SetCullPass(cullPass);
-        data.SetEnableRejectLists(Config::Get().m_ClusterTwoPass ? 1u : 0u);
+        // The transparent bucket has no revival pass, so it never records rejects (they would be built with nothing
+        // to draw them).
+        data.SetEnableRejectLists((Config::Get().m_ClusterTwoPass && args.m_AlphaMode != srrhi::CommonConsts::ALPHA_MODE_BLEND) ? 1u : 0u);
 
         // Streaming is always on: the traversal asks for any group the arena does not hold, and the age filter
         // hands back the ones the camera has left. Without cluster data there is no table to read, so it is off.
         const GeometryStreaming* streaming = g_Renderer.m_GeometryStreaming.get();
         // The queues hold a budget (Scene::FinalizeLoadedScene), so the traversal has to know the capacities it
         // may fill: an append past one is dropped and counted instead of writing past the buffer.
-        const uint32_t clusterBucket = args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_OPAQUE ?
-            Scene::kClusterBucketOpaque : Scene::kClusterBucketMasked;
+        const uint32_t clusterBucket =
+            args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_OPAQUE ? Scene::kClusterBucketOpaque :
+            args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_MASK ? Scene::kClusterBucketMasked :
+            Scene::kClusterBucketTransparent;
         data.SetMaxNodeRefs(scene.m_MaxClusterNodeCount[clusterBucket]);
         data.SetMaxGroupRefs(scene.m_MaxClusterGroupCount[clusterBucket]);
         // The compute software raster's split: 0 leaves every cluster on the mesh path.
@@ -487,9 +491,12 @@ protected:
 
     uint32_t ClusterBucketIndex(const BasePassRenderingArgs& args)
     {
-        // Both traversal blocks are opaque-or-masked, and each bucket's bounds come from its own instances.
-        const uint32_t bucketIndex = args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_OPAQUE ?
-            Scene::kClusterBucketOpaque : Scene::kClusterBucketMasked;
+        // Each traversal block is keyed by alpha mode: opaque and masked feed the id pass, transparent has its own
+        // bucket so it gets its own worst-case traversal buffers and counters.
+        const uint32_t bucketIndex =
+            args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_OPAQUE ? Scene::kClusterBucketOpaque :
+            args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_MASK ? Scene::kClusterBucketMasked :
+            Scene::kClusterBucketTransparent;
         SDL_assert(bucketIndex < Scene::kClusterBucketCount);
         return bucketIndex;
     }
@@ -504,7 +511,8 @@ protected:
         if (Config::Get().m_ClusterStatsFrame == int(g_Renderer.m_FrameNumber))
         {
             g_Renderer.RequestClusterCountersReadback(handles.clusterCounters, commandList, bucketIndex,
-                bucketIndex == Scene::kClusterBucketOpaque ? "Opaque" : "Masked", focalPixels);
+                bucketIndex == Scene::kClusterBucketOpaque ? "Opaque"
+                : bucketIndex == Scene::kClusterBucketMasked ? "Masked" : "Transparent", focalPixels);
         }
 
         if (g_Renderer.IsClusterCountersLive())
@@ -1176,7 +1184,11 @@ public:
         
 
         BasePassResources& res = Resources();
-        res.DeclareResources(renderGraph, GetName());
+        // The transparent bucket only allocates and traverses cluster buffers when something consumes them (a
+        // non-forward technique or a cluster-counter readback); the plain forward path then stays allocation- and
+        // image-identical to the pre-OIT baseline.
+        const bool bClusters = NeedsTransparentClusters();
+        res.DeclareResources(renderGraph, GetName(), bClusters ? static_cast<int>(Scene::kClusterBucketTransparent) : Scene::kClusterBucketNone);
 
         const uint32_t width = g_Renderer.m_RHI->m_SwapchainExtent.x;
         const uint32_t height = g_Renderer.m_RHI->m_SwapchainExtent.y;
@@ -1225,6 +1237,12 @@ public:
             renderGraph.WriteBuffer(res.m_OccludedIndirectBuffer);
         }
 
+        if (bClusters)
+        {
+            WriteClusterBuffers(renderGraph);
+            renderGraph.ReadBuffer(res.m_ClusterIndirectBuffer);
+        }
+
         renderGraph.DeclareBuffer(RenderGraph::GetSPDAtomicCounterDesc("Transparent SPD Atomic Counter"), m_RG_SPDAtomicCounter);
         renderGraph.WriteBuffer(m_RG_SPDAtomicCounter);
 
@@ -1238,6 +1256,8 @@ public:
         const uint32_t numTransparent = g_Renderer.m_Scene.m_TransparentBucket.m_Count;
         if (numTransparent == 0) return;
 
+        const bool bClusters = NeedsTransparentClusters();
+
         BasePassResources& res = Resources();
         ResourceHandles handles;
         handles.visibleCount = renderGraph.GetBuffer(res.m_VisibleCountBuffer, RGResourceAccessMode::Write);
@@ -1250,6 +1270,9 @@ public:
         handles.hzb = g_Renderer.m_EnableOcclusionCulling ? renderGraph.GetTexture(g_RG_HZBTexture, RGResourceAccessMode::Read) : nullptr;
         handles.hdr = renderGraph.GetTexture(g_RG_HDRColor, RGResourceAccessMode::Read);
         handles.opaque = renderGraph.GetTexture(g_RG_OpaqueColor, RGResourceAccessMode::Write);
+
+        if (bClusters)
+            FetchClusterHandles(renderGraph, handles);
 
         // Downsample HDR to pow2 opaque texture via linear interpolation shader
         DownsampleTextureToPow2(commandList, handles.hdr, handles.opaque, srrhi::CommonConsts::SAMPLER_LINEAR_CLAMP_INDEX);
@@ -1276,7 +1299,20 @@ public:
         args.m_BackFaceCull = true;
 
         PerformOcclusionCulling(commandList, args, handles);
+        // The transparent bucket's own cluster traversal, when a consumer needs its cut (a non-forward technique or a
+        // cluster-counter readback). The draw stays the instanced forward path until the OIT gather replaces it.
+        if (bClusters)
+            PerformClusterTraversal(commandList, args, handles, false);
         RenderInstances(commandList, args, handles);
+    }
+
+    // The transparent bucket's cluster buffers are allocated and its traversal runs only when a consumer exists: a
+    // non-forward OIT technique (later phases) or a cluster-counter readback this frame.
+    bool NeedsTransparentClusters() const
+    {
+        return g_Renderer.m_TransparentTechnique != TransparentTechnique::Forward ||
+               Config::Get().m_ClusterStatsFrame == int(g_Renderer.m_FrameNumber) ||
+               g_Renderer.IsClusterCountersLive();
     }
 
     const char* GetName() const override { return "TransparentPass"; }

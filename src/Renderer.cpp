@@ -443,6 +443,13 @@ bool Renderer::InitializeGPUStack(SDL_Window* window)
     m_bComputeRaster = Config::Get().m_bComputeRaster;
     SDL_Log("[Init] Compute software raster: %s (half-extent <= %.1f px)", m_bComputeRaster ? "on" : "off",
             static_cast<double>(Config::Get().m_ComputeRasterPixels));
+    m_TransparentTechnique = Config::Get().m_TransparentTechnique;
+    m_OitLayers = Config::Get().m_OitLayers;
+    m_OitPoolMiB = Config::Get().m_OitPoolMiB;
+    SDL_Log("[Init] Transparent technique: %s (OIT layers %d, pool %d MB)",
+            m_TransparentTechnique == TransparentTechnique::Forward ? "forward" :
+            m_TransparentTechnique == TransparentTechnique::Wboit ? "wboit" : "list",
+            m_OitLayers, m_OitPoolMiB);
     if (Config::Get().m_bNoTAA)
         m_bTAAEnabled = false;
     if (Config::Get().m_OmmDebugPrimitive >= 0 || Config::Get().m_OmmDumpMipsPrimitive >= 0)
@@ -2592,7 +2599,7 @@ nvrhi::CommandListHandle Renderer::AcquireCommandList(bool bImmediatelyQueue)
 void Renderer::CopyClusterCountersForPanel(nvrhi::BufferHandle counters, nvrhi::CommandListHandle commandList, uint32_t bucketIndex)
 {
     SDL_assert(counters != nullptr);
-    SDL_assert(bucketIndex < 2);
+    SDL_assert(bucketIndex < Scene::kClusterBucketCount);
 
     ClusterCountersReadback& readback = m_ClusterCountersReadback[bucketIndex];
     const uint32_t writeIndex = m_FrameNumber % kClusterCounterReadbackBuffers;
@@ -2603,7 +2610,9 @@ void Renderer::CopyClusterCountersForPanel(nvrhi::BufferHandle counters, nvrhi::
         desc.byteSize = sizeof(srrhi::ClusterCounters);
         desc.structStride = sizeof(srrhi::ClusterCounters);
         desc.cpuAccess = nvrhi::CpuAccessMode::Read;
-        desc.debugName = bucketIndex == 0 ? "ClusterCountersPanelOpaque" : "ClusterCountersPanelMasked";
+        desc.debugName = bucketIndex == Scene::kClusterBucketOpaque ? "ClusterCountersPanelOpaque"
+                       : bucketIndex == Scene::kClusterBucketMasked ? "ClusterCountersPanelMasked"
+                       : "ClusterCountersPanelTransparent";
         readback.m_PanelStaging[writeIndex] = m_RHI->m_NvrhiDevice->createBuffer(desc);
         readback.m_PanelEvent[writeIndex] = m_RHI->m_NvrhiDevice->createEventQuery();
     }
@@ -2617,7 +2626,7 @@ void Renderer::CopyClusterCountersForPanel(nvrhi::BufferHandle counters, nvrhi::
 
 void Renderer::PollClusterCounters()
 {
-    for (uint32_t bucketIndex = 0; bucketIndex < 2; ++bucketIndex)
+    for (uint32_t bucketIndex = 0; bucketIndex < Scene::kClusterBucketCount; ++bucketIndex)
     {
         ClusterCountersReadback& readback = m_ClusterCountersReadback[bucketIndex];
 
@@ -2642,13 +2651,13 @@ void Renderer::PollClusterCounters()
 
 const srrhi::ClusterCounters& Renderer::GetClusterCounters(uint32_t bucketIndex) const
 {
-    SDL_assert(bucketIndex < 2);
+    SDL_assert(bucketIndex < Scene::kClusterBucketCount);
     return m_ClusterCountersReadback[bucketIndex].m_Latest;
 }
 
 bool Renderer::ClusterCountersValid(uint32_t bucketIndex) const
 {
-    SDL_assert(bucketIndex < 2);
+    SDL_assert(bucketIndex < Scene::kClusterBucketCount);
     return m_ClusterCountersReadback[bucketIndex].m_bHasLatest;
 }
 
@@ -2657,7 +2666,7 @@ void Renderer::RequestClusterCountersReadback(nvrhi::BufferHandle counters, nvrh
 {
     SDL_assert(counters != nullptr);
     SDL_assert(bucketName != nullptr);
-    SDL_assert(bucketIndex < 2);
+    SDL_assert(bucketIndex < Scene::kClusterBucketCount);
 
     ClusterCountersReadback& readback = m_ClusterCountersReadback[bucketIndex];
 
@@ -2667,7 +2676,9 @@ void Renderer::RequestClusterCountersReadback(nvrhi::BufferHandle counters, nvrh
         desc.byteSize = sizeof(srrhi::ClusterCounters);
         desc.structStride = sizeof(srrhi::ClusterCounters);
         desc.cpuAccess = nvrhi::CpuAccessMode::Read;
-        desc.debugName = bucketIndex == 0 ? "ClusterCountersStagingOpaque" : "ClusterCountersStagingMasked";
+        desc.debugName = bucketIndex == Scene::kClusterBucketOpaque ? "ClusterCountersStagingOpaque"
+                       : bucketIndex == Scene::kClusterBucketMasked ? "ClusterCountersStagingMasked"
+                       : "ClusterCountersStagingTransparent";
         readback.m_Staging = m_RHI->m_NvrhiDevice->createBuffer(desc);
     }
 
@@ -2705,8 +2716,12 @@ void Renderer::LogClusterCounters()
     }
 
     // A legacy-path stats run has no cluster counters to log, but its base pass statistics are the point of it.
-    if (m_ClusterCountersReadback[0].m_BucketName == nullptr && m_ClusterCountersReadback[1].m_BucketName == nullptr &&
-        m_SelectedRendererIndexForPipelineStatistics == -1)
+    bool anyBucketNamed = false;
+    for (uint32_t i = 0; i < Scene::kClusterBucketCount; ++i)
+    {
+        anyBucketNamed = anyBucketNamed || m_ClusterCountersReadback[i].m_BucketName != nullptr;
+    }
+    if (!anyBucketNamed && m_SelectedRendererIndexForPipelineStatistics == -1)
     {
         return;
     }
@@ -2719,7 +2734,7 @@ void Renderer::LogClusterCounters()
     if (Config::Get().m_ClusterFreezeCulling)
         viewPosition = m_Scene.m_FrozenCullingCameraPos;
 
-    for (uint32_t bucketIndex = 0; bucketIndex < 2; ++bucketIndex)
+    for (uint32_t bucketIndex = 0; bucketIndex < Scene::kClusterBucketCount; ++bucketIndex)
     {
         ClusterCountersReadback& readback = m_ClusterCountersReadback[bucketIndex];
         if (readback.m_BucketName == nullptr)
@@ -2734,7 +2749,9 @@ void Renderer::LogClusterCounters()
         memcpy(&counters, data, sizeof(counters));
         m_RHI->m_NvrhiDevice->unmapBuffer(readback.m_Staging);
 
-        const Scene::BucketInfo& bucket = bucketIndex == 0 ? m_Scene.m_OpaqueBucket : m_Scene.m_MaskedBucket;
+        const Scene::BucketInfo& bucket = bucketIndex == Scene::kClusterBucketOpaque ? m_Scene.m_OpaqueBucket
+                                      : bucketIndex == Scene::kClusterBucketMasked ? m_Scene.m_MaskedBucket
+                                      : m_Scene.m_TransparentBucket;
 
         ClusterLod::CutParams params;
         params.m_ViewPosition = viewPosition;
