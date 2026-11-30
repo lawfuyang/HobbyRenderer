@@ -183,6 +183,28 @@ void CommonResources::Initialize()
 
         // ImGui blend (straight alpha, matches imgui implementation)
         BlendTargetImGui = BlendTargetAlpha;
+
+        // WBOIT revealage: dst = dst * (1 - src.r), i.e. the running product of (1 - alpha) over the transparent
+        // fragments. InvSrcColor reads the R channel the reveal target stores, which has no alpha of its own.
+        BlendTargetWboitReveal = nvrhi::BlendState::RenderTarget{};
+        BlendTargetWboitReveal.blendEnable = true;
+        BlendTargetWboitReveal.srcBlend = BF::Zero;
+        BlendTargetWboitReveal.destBlend = BF::InvSrcColor;
+        BlendTargetWboitReveal.blendOp = BO::Add;
+        BlendTargetWboitReveal.srcBlendAlpha = BF::Zero;
+        BlendTargetWboitReveal.destBlendAlpha = BF::InvSrcAlpha;
+        BlendTargetWboitReveal.blendOpAlpha = BO::Add;
+
+        // WBOIT composite over the lit HDR: result = colour * (1 - reveal) + dst * reveal, with `reveal` in the
+        // composite output's alpha, so InvSrcAlpha scales the source by the opacity and SrcAlpha scales the dst.
+        BlendTargetWboitComposite = nvrhi::BlendState::RenderTarget{};
+        BlendTargetWboitComposite.blendEnable = true;
+        BlendTargetWboitComposite.srcBlend = BF::InvSrcAlpha;
+        BlendTargetWboitComposite.destBlend = BF::SrcAlpha;
+        BlendTargetWboitComposite.blendOp = BO::Add;
+        BlendTargetWboitComposite.srcBlendAlpha = BF::One;
+        BlendTargetWboitComposite.destBlendAlpha = BF::InvSrcAlpha;
+        BlendTargetWboitComposite.blendOpAlpha = BO::Add;
     }
 
     // Initialize common depth-stencil states

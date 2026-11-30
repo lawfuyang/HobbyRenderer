@@ -1,10 +1,15 @@
 # Order-Independent Transparency (OIT) — Implementation Plan
 
-Status: Section 1 (Prerequisites) is **implemented** — T0.1 (config switches), T0.2 (transparent
-cluster bucket), T0.3 (generated test scene). The T0.2 gate is verified: with `--cluster-no-culling`
-the transparent bucket's cut matches the CPU reference (192 instances / 576 clusters). Phases 1–2
-(WBOIT, list-OIT) are not started. The rest of this document remains the plan; it is the follow-up to
-`docs/order-independent-transparency-research-2026-11-30.md`.
+Status: Section 1 (Prerequisites) **and Phase 1 (WBOIT) are implemented and verified**. Prerequisites:
+T0.1 (config switches), T0.2 (transparent cluster bucket), T0.3 (generated test scene); T0.2 gate passes
+(`--cluster-no-culling` cut match, 192 instances / 576 clusters). Phase 1: the transparent bucket gathers
+into weighted `accum` + `reveal` targets and a full-screen composite resolves them over HDR; verified with
+`--rendergraph-strict-access --rhidebug [--rhidebug-gpu]` (clean), RenderDoc `verify` (0 problems), PIX
+playback (exit 0) and per-pass timings (gather 0.44 ms, composite 0.05 ms). Note: the Phase-1 gather runs
+on the existing forward instanced transparent draw rather than a cluster mesh shader, because the
+full-interpolant cluster mesh shader (`ClusterBasePass.hlsl`) no longer exists; moving the gather onto the
+cluster path rides with the instancing removal. Phase 2 (list-OIT) is not started. The rest of this document
+remains the plan; it is the follow-up to `docs/order-independent-transparency-research-2026-11-30.md`.
 
 References used throughout:
 

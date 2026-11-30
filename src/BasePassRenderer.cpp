@@ -9,6 +9,7 @@
 #include "shaders/srrhi/cpp/GPUCulling.h"
 #include "shaders/srrhi/cpp/Cluster.h"
 #include "shaders/srrhi/cpp/ResizeToNextLowestPowerOfTwo.h"
+#include "shaders/srrhi/cpp/OitComposite.h"
 
 extern RGTextureHandle g_RG_DepthTexture;
 extern RGTextureHandle g_RG_HZBTexture;
@@ -151,6 +152,9 @@ public:
         nvrhi::TextureHandle opaque;
         // The cluster draws write ids into this; it is the bucket's only colour target.
         nvrhi::TextureHandle visibility;
+        // Weighted, Blended OIT gather targets (the transparent bucket when the WBOIT technique is selected).
+        nvrhi::TextureHandle oitAccum;
+        nvrhi::TextureHandle oitReveal;
     };
     
     virtual void Render(nvrhi::CommandListHandle commandList, const RenderGraph& renderGraph) override = 0;
@@ -656,20 +660,45 @@ protected:
         // The cluster path serves the opaque and masked buckets only: the transparent bucket keeps the plain
         // vertex-shader path, which can still be sorted per surface (docs/cluster-lod-implementation-plan.md §7).
         const bool bDrawClusters = !bUseAlphaBlend;
+        // Weighted, Blended OIT draws the transparent bucket into the weighted accum + reveal targets instead of
+        // blending straight into the HDR colour.
+        const bool bOitWboit = bUseAlphaBlend && g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
 
         const uint32_t effectiveDebugMode = uint32_t(Config::Get().m_DebugMode);
 
-        // A cluster bucket writes the packed visibility id; the transparent bucket blends into the HDR colour.
-        const nvrhi::FramebufferHandle framebuffer = bDrawClusters ?
-            g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
-                nvrhi::FramebufferDesc().addColorAttachment(handles.visibility).setDepthAttachment(depthTexture)) :
-            g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
+        // A cluster bucket writes the packed visibility id; the transparent bucket blends into the HDR colour, or
+        // (Weighted, Blended OIT) accumulates into the weighted-colour and revealage targets.
+        nvrhi::FramebufferHandle framebuffer;
+        if (bOitWboit)
+        {
+            framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
+                nvrhi::FramebufferDesc()
+                    .addColorAttachment(handles.oitAccum)
+                    .addColorAttachment(handles.oitReveal)
+                    .setDepthAttachment(depthTexture));
+        }
+        else if (bDrawClusters)
+        {
+            framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
+                nvrhi::FramebufferDesc().addColorAttachment(handles.visibility).setDepthAttachment(depthTexture));
+        }
+        else
+        {
+            framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
                 nvrhi::FramebufferDesc().addColorAttachment(hdrColor).setDepthAttachment(depthTexture));
+        }
 
         nvrhi::FramebufferInfoEx fbInfo;
         // One integer target for a cluster bucket. The depth and stencil state is the same on both paths, so the
         // stencil the deferred pass tests against still marks the same surfaces.
-        fbInfo.colorFormats = { bDrawClusters ? nvrhi::Format::R32_UINT : Renderer::HDR_COLOR_FORMAT };
+        if (bOitWboit)
+        {
+            fbInfo.colorFormats = { nvrhi::Format::RGBA16_FLOAT, nvrhi::Format::R16_FLOAT };
+        }
+        else
+        {
+            fbInfo.colorFormats = { bDrawClusters ? nvrhi::Format::R32_UINT : Renderer::HDR_COLOR_FORMAT };
+        }
         fbInfo.setDepthFormat(Renderer::DEPTH_FORMAT);
 
         const uint32_t w = g_Renderer.m_RHI->m_SwapchainExtent.x;
@@ -760,7 +789,15 @@ protected:
         
         if (args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_BLEND)
         {
-            renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAlpha;
+            if (bOitWboit)
+            {
+                renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAdditive;
+                renderState.blendState.targets[1] = CommonResources::GetInstance().BlendTargetWboitReveal;
+            }
+            else
+            {
+                renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAlpha;
+            }
             renderState.depthStencilState = CommonResources::GetInstance().DepthRead;
         }
         else
@@ -775,7 +812,9 @@ protected:
         }
 
         // Only the transparent bucket reaches this: the cluster buckets all write visibility ids.
-        const uint32_t psID = ShaderID::BASEPASS_FORWARD_PSMAIN_FORWARD_TRANSPARENT_FORWARD_TRANSPARENT_1;
+        const uint32_t psID = bOitWboit
+            ? ShaderID::BASEPASS_FORWARDWBOIT_PSMAIN_FORWARD_WBOIT_FORWARD_TRANSPARENT_1_FORWARD_WBOIT_1
+            : ShaderID::BASEPASS_FORWARD_PSMAIN_FORWARD_TRANSPARENT_FORWARD_TRANSPARENT_1;
 
         if (bDrawClusters)
         {
@@ -1243,6 +1282,31 @@ public:
             renderGraph.ReadBuffer(res.m_ClusterIndirectBuffer);
         }
 
+        // Weighted, Blended OIT targets: the gather accumulates into these and the composite resolves them over HDR.
+        const bool bWboit = g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
+        if (bWboit)
+        {
+            RGTextureDesc accumDesc;
+            accumDesc.m_NvrhiDesc.width = width;
+            accumDesc.m_NvrhiDesc.height = height;
+            accumDesc.m_NvrhiDesc.format = nvrhi::Format::RGBA16_FLOAT;
+            accumDesc.m_NvrhiDesc.isRenderTarget = true;
+            accumDesc.m_NvrhiDesc.debugName = "WBOIT_Accum_RG";
+            accumDesc.m_NvrhiDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+            accumDesc.m_NvrhiDesc.setClearValue(nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+            renderGraph.DeclareTexture(accumDesc, m_RG_WboitAccum);
+
+            RGTextureDesc revealDesc = accumDesc;
+            revealDesc.m_NvrhiDesc.format = nvrhi::Format::R16_FLOAT;
+            revealDesc.m_NvrhiDesc.debugName = "WBOIT_Reveal_RG";
+            revealDesc.m_NvrhiDesc.setClearValue(nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+            renderGraph.DeclareTexture(revealDesc, m_RG_WboitReveal);
+
+            // Written by the gather and sampled by the composite in this same pass.
+            renderGraph.ReadTexture(m_RG_WboitAccum);
+            renderGraph.ReadTexture(m_RG_WboitReveal);
+        }
+
         renderGraph.DeclareBuffer(RenderGraph::GetSPDAtomicCounterDesc("Transparent SPD Atomic Counter"), m_RG_SPDAtomicCounter);
         renderGraph.WriteBuffer(m_RG_SPDAtomicCounter);
 
@@ -1270,6 +1334,13 @@ public:
         handles.hzb = g_Renderer.m_EnableOcclusionCulling ? renderGraph.GetTexture(g_RG_HZBTexture, RGResourceAccessMode::Read) : nullptr;
         handles.hdr = renderGraph.GetTexture(g_RG_HDRColor, RGResourceAccessMode::Read);
         handles.opaque = renderGraph.GetTexture(g_RG_OpaqueColor, RGResourceAccessMode::Write);
+
+        const bool bWboit = g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
+        if (bWboit)
+        {
+            handles.oitAccum = renderGraph.GetTexture(m_RG_WboitAccum, RGResourceAccessMode::Write);
+            handles.oitReveal = renderGraph.GetTexture(m_RG_WboitReveal, RGResourceAccessMode::Write);
+        }
 
         if (bClusters)
             FetchClusterHandles(renderGraph, handles);
@@ -1299,18 +1370,46 @@ public:
         args.m_BackFaceCull = true;
 
         PerformOcclusionCulling(commandList, args, handles);
-        // The transparent bucket's own cluster traversal, when a consumer needs its cut (a non-forward technique or a
-        // cluster-counter readback). The draw stays the instanced forward path until the OIT gather replaces it.
+        // The transparent bucket's own cluster traversal, when a consumer needs its cut (a list-OIT gather or a
+        // cluster-counter readback). The WBOIT gather runs on the forward instanced path and needs no cluster cut.
         if (bClusters)
             PerformClusterTraversal(commandList, args, handles, false);
+
+        if (bWboit)
+        {
+            commandList->clearTextureFloat(handles.oitAccum, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+            commandList->clearTextureFloat(handles.oitReveal, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
+        }
         RenderInstances(commandList, args, handles);
+
+        // Resolve the weighted blend over the lit HDR: colour * (1 - reveal) + dst * reveal.
+        if (bWboit)
+        {
+            PROFILE_GPU_SCOPED("WBOIT Composite", commandList);
+            srrhi::OitCompositeInputs inputs;
+            inputs.SetAccum(handles.oitAccum);
+            inputs.SetReveal(handles.oitReveal);
+            nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(inputs);
+            bset.addItem(nvrhi::BindingSetItem::Sampler(0, CommonResources::GetInstance().PointClamp));
+            nvrhi::FramebufferHandle fb = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
+                nvrhi::FramebufferDesc().addColorAttachment(handles.hdr));
+            nvrhi::BlendState::RenderTarget blend = CommonResources::GetInstance().BlendTargetWboitComposite;
+            Renderer::RenderPassParams params{
+                .commandList    = commandList,
+                .shaderID       = ShaderID::OITCOMPOSITE_PSMAIN,
+                .bindingSetDesc = bset,
+                .framebuffer    = fb,
+                .blendState     = &blend
+            };
+            g_Renderer.AddFullScreenPass(params);
+        }
     }
 
     // The transparent bucket's cluster buffers are allocated and its traversal runs only when a consumer exists: a
     // non-forward OIT technique (later phases) or a cluster-counter readback this frame.
     bool NeedsTransparentClusters() const
     {
-        return g_Renderer.m_TransparentTechnique != TransparentTechnique::Forward ||
+        return g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit ||
                Config::Get().m_ClusterStatsFrame == int(g_Renderer.m_FrameNumber) ||
                g_Renderer.IsClusterCountersLive();
     }
@@ -1319,6 +1418,8 @@ public:
 
 private:
     RGBufferHandle m_RG_SPDAtomicCounter;
+    RGTextureHandle m_RG_WboitAccum;
+    RGTextureHandle m_RG_WboitReveal;
 };
 
 class HZBGeneratorPhase2 : public IRenderer

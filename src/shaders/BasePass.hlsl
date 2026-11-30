@@ -51,7 +51,7 @@ float3 ApplyVolumeAttenuation(float3 radiance, float transmissionDistance, float
 #if defined(FORWARD_TRANSPARENT)
 // The transparent bucket is the only forward-shaded path left, so it keeps its own body: it needs the material
 // samples and then lights them itself, where the G-buffer buckets hand the same samples to the shared evaluation.
-float4 Forward_PSMain(VSOut input) : SV_TARGET
+float4 ShadeForward(VSOut input)
 {
     // Instance + material
     srrhi::PerInstanceData inst = g_Instances[input.instanceID];
@@ -252,5 +252,42 @@ float4 Forward_PSMain(VSOut input) : SV_TARGET
 
     return float4(color, alpha);
 }
+
+// The plain forward transparent draw: the shaded colour is blended into the HDR target with alpha.
+float4 Forward_PSMain(VSOut input) : SV_TARGET
+{
+    return ShadeForward(input);
+}
+
+#if defined(FORWARD_WBOIT)
+struct WboitOut
+{
+    float4 accum  : SV_TARGET0;   // weighted, premultiplied colour sum (blend ONE, ONE)
+    float  reveal : SV_TARGET1;   // alpha for the (1 - alpha) product (blend ZERO, InvSrcColor)
+};
+
+// Weighted, Blended OIT gather (McGuire & Bavoil 2013), ported from
+// vk_order_independent_transparency/shaders/oitWeighted.frag.glsl. The fragment is forward-shaded exactly as the
+// plain path and then weighted by depth and colour so the accumulation is order independent.
+WboitOut ForwardWboit_PSMain(VSOut input)
+{
+    float4 color = ShadeForward(input);
+    color.rgb *= color.a;   // premultiply
+
+    // Camera-space distance stands in for the sample's linear view depth; the weight only has to bias nearer
+    // fragments, and it cancels in the single-layer case so the composite matches plain alpha blending.
+    const float depthZ = length(g_PerFrame.m_CameraPos.xyz - input.worldPos);
+    const float distWeight = clamp(0.03 / (1e-5 + pow(depthZ / 200.0, 4.0)), 1e-2, 3e3);
+
+    float alphaWeight = min(1.0, max(max(color.r, color.g), max(color.b, color.a)) * 40.0 + 0.01);
+    alphaWeight *= alphaWeight;
+    const float weight = alphaWeight * distWeight;
+
+    WboitOut o;
+    o.accum  = color * weight;
+    o.reveal = color.a;
+    return o;
+}
+#endif // FORWARD_WBOIT
 
 #endif

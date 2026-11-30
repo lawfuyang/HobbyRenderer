@@ -56,6 +56,8 @@ public:
     nvrhi::BlendState::RenderTarget BlendTargetAdditive;            // Additive (One, One)
     nvrhi::BlendState::RenderTarget BlendTargetMultiply;            // Multiply (DstColor, Zero)
     nvrhi::BlendState::RenderTarget BlendTargetImGui;               // ImGui-specific
+    nvrhi::BlendState::RenderTarget BlendTargetWboitReveal;         // dst *= (1 - src.r): revealage product
+    nvrhi::BlendState::RenderTarget BlendTargetWboitComposite;      // (InvSrcAlpha, SrcAlpha): WBOIT resolve over HDR
 
     // Common depth-stencil states
     nvrhi::DepthStencilState DepthDisabled;          // No depth test/write
