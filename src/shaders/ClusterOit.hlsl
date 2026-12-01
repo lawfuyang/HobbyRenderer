@@ -12,9 +12,6 @@
 	list. Nothing here writes a colour or a visibility id.
 */
 
-static const StructuredBuffer<srrhi::ClusterJob>    g_ClusterJobs    = srrhi::BasePassInputs::GetClusterJobs();
-static const StructuredBuffer<srrhi::ClusterRecord> g_ClusterRecords = srrhi::BasePassInputs::GetClusterRecords();
-
 struct ClusterOitPayload
 {
     uint m_InstanceIndex;
@@ -63,7 +60,7 @@ void MSMain(
 
     if (outputIndex < cluster.m_VertexCount)
     {
-        const srrhi::Vertex vertex = UnpackVertex(ReadClusterVertex(streamBase, cluster, outputIndex));
+        const srrhi::Vertex vertex = LoadClusterVertex(streamBase, cluster, outputIndex);
 
         // The same vertex output the forward path builds, so the gather's shading is identical.
         VSOut output = PrepareVSOut(vertex, instance, payload.m_InstanceIndex, cluster.m_LODLevel);
@@ -72,5 +69,5 @@ void MSMain(
     }
 
     if (outputIndex < cluster.m_TriangleCount)
-        triangles[outputIndex] = UnpackTriangle(g_ClusterStreamData[streamBase + cluster.m_TriangleOffset + outputIndex]);
+        triangles[outputIndex] = LoadClusterTriangle(streamBase, cluster, outputIndex);
 }

@@ -140,6 +140,19 @@ void ImGuiLayer::UpdateFrame()
             ImGui::Checkbox("Enable Animations", &g_Renderer.m_EnableAnimations);
             ImGui::Checkbox("Enable RT Shadows", &g_Renderer.m_EnableRTShadows);
 
+            // ReSTIR DI is direct illumination, so it sits with the other direct-lighting switches rather than under
+            // the indirect-lighting technique choice.
+            if (ImGui::TreeNode("ReSTIR DI"))
+            {
+                ImGui::Checkbox("Enable ReSTIR DI", &g_Renderer.m_EnableReSTIRDI);
+                if (g_Renderer.m_EnableReSTIRDI)
+                {
+                    extern void RTXDIIMGUISettings();
+                    RTXDIIMGUISettings();
+                }
+                ImGui::TreePop();
+            }
+
             if (ImGui::TreeNode("Path Tracer"))
             {
                 int maxBounces = (int)g_Renderer.m_PathTracerMaxBounces;
@@ -192,15 +205,6 @@ void ImGuiLayer::UpdateFrame()
                     int debugMode = static_cast<int>(g_Renderer.m_SHARCDebugMode);
                     if (ImGui::Combo("SHARC Debug", &debugMode, debugModes, IM_ARRAYSIZE(debugModes)))
                         g_Renderer.m_SHARCDebugMode = static_cast<uint32_t>(debugMode);
-                }
-
-                // ReSTIR DI is the direct-lighting half of the same technique choice, so it lives here rather than
-                // with the shadowing switches.
-                ImGui::Checkbox("ReSTIR DI", &g_Renderer.m_EnableReSTIRDI);
-                if (g_Renderer.m_EnableReSTIRDI)
-                {
-                    extern void RTXDIIMGUISettings();
-                    RTXDIIMGUISettings();
                 }
 
                 ImGui::TreePop();

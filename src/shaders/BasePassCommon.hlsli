@@ -14,6 +14,11 @@ static const srrhi::BasePassConstants g_PerFrame = srrhi::BasePassInputs::GetPer
 static const StructuredBuffer<srrhi::PerInstanceData> g_Instances = srrhi::BasePassInputs::GetInstances();
 static const StructuredBuffer<srrhi::VertexQuantized> g_Vertices = srrhi::BasePassInputs::GetVertices();
 
+// The two views every cluster geometry source starts from: the visible-job list it is dispatched over, and the
+// record table a job names its cluster in.
+static const StructuredBuffer<srrhi::ClusterJob>    g_ClusterJobs    = srrhi::BasePassInputs::GetClusterJobs();
+static const StructuredBuffer<srrhi::ClusterRecord> g_ClusterRecords = srrhi::BasePassInputs::GetClusterRecords();
+
 // The cluster's triangle and vertex words live in the group's blob, so element offsets in the cluster record are
 // group-local and the group's address in the streaming arena is added to them. The traversal only emits a job for
 // a group whose address is valid, so the address is not tested again here.
@@ -39,6 +44,18 @@ srrhi::VertexQuantized ReadClusterVertex(uint streamBase, srrhi::ClusterRecord c
     vq.m_Uv      = g_ClusterStreamData[at + 4u];
     vq.m_Tangent = g_ClusterStreamData[at + 5u];
     return vq;
+}
+
+// The two decodes built on the blob reads above: a vertex expanded to the float form the vertex shaders take, and
+// a triangle's three vertex indices.
+srrhi::Vertex LoadClusterVertex(uint streamBase, srrhi::ClusterRecord cluster, uint localIndex)
+{
+    return UnpackVertex(ReadClusterVertex(streamBase, cluster, localIndex));
+}
+
+uint3 LoadClusterTriangle(uint streamBase, srrhi::ClusterRecord cluster, uint index)
+{
+    return UnpackTriangle(g_ClusterStreamData[streamBase + cluster.m_TriangleOffset + index]);
 }
 
 // The visibility id, 32 bits, zero meaning "no surface":

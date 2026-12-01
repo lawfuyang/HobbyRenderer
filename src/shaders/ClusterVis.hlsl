@@ -26,9 +26,6 @@
 	    6..0    triangle  the triangle's index inside its cluster
 */
 
-static const StructuredBuffer<srrhi::ClusterJob>    g_ClusterJobs    = srrhi::BasePassInputs::GetClusterJobs();
-static const StructuredBuffer<srrhi::ClusterRecord> g_ClusterRecords = srrhi::BasePassInputs::GetClusterRecords();
-
 struct ClusterVisPayload
 {
     uint m_InstanceIndex;
@@ -95,7 +92,7 @@ void MSMain(
 
     if (outputIndex < cluster.m_VertexCount)
     {
-        const srrhi::Vertex vertex = UnpackVertex(ReadClusterVertex(streamBase, cluster, outputIndex));
+        const srrhi::Vertex vertex = LoadClusterVertex(streamBase, cluster, outputIndex);
 
         // The same two multiplications PrepareVSOut performs, in the same order. A different association of the
         // same matrices rounds differently, and the depth would stop matching the raster path's.
@@ -109,7 +106,7 @@ void MSMain(
 
     if (outputIndex < cluster.m_TriangleCount)
     {
-        triangles[outputIndex] = UnpackTriangle(g_ClusterStreamData[streamBase + cluster.m_TriangleOffset + outputIndex]);
+        triangles[outputIndex] = LoadClusterTriangle(streamBase, cluster, outputIndex);
 
         VisPrimitiveOut primitive;
         primitive.m_JobIndex = payload.m_JobIndex;

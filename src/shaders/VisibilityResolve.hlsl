@@ -24,10 +24,8 @@ static const Texture2D<uint> g_VisibilityBuffer = srrhi::VisibilityResolveInputs
 static const StructuredBuffer<srrhi::ClusterJob> g_ClusterJobsCompute =
     srrhi::VisibilityResolveInputs::GetClusterJobsCompute();
 
-static const StructuredBuffer<srrhi::ClusterJob>    g_ClusterJobs       = srrhi::BasePassInputs::GetClusterJobs();
 static const StructuredBuffer<srrhi::ClusterJob>    g_ClusterJobsSecond = srrhi::BasePassInputs::GetClusterJobsSecond();
 static const StructuredBuffer<srrhi::ClusterJob>    g_ClusterJobsMasked = srrhi::BasePassInputs::GetClusterJobsMasked();
-static const StructuredBuffer<srrhi::ClusterRecord> g_ClusterRecords    = srrhi::BasePassInputs::GetClusterRecords();
 
 // One attribute of the triangle, weighted by the perspective-correct barycentrics.
 float4 Blend(float4 a, float4 b, float4 c, float3 w)

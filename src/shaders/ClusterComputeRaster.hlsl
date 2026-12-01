@@ -26,8 +26,6 @@
 	per-sample append are all new cost. It pays only once the raster would shade materials, which here it does not.
 */
 
-static const StructuredBuffer<srrhi::ClusterJob> g_ComputeJobs = srrhi::BasePassInputs::GetClusterJobs();
-static const StructuredBuffer<srrhi::ClusterRecord> g_ClusterRecords = srrhi::BasePassInputs::GetClusterRecords();
 static const RWStructuredBuffer<uint4> g_Stamps = srrhi::ClusterComputeRasterInputs::GetStamps();
 static const RWStructuredBuffer<uint> g_StampArgs = srrhi::ClusterComputeRasterInputs::GetStampArgs();
 
@@ -46,7 +44,7 @@ float EdgeFunction(float2 a, float2 b, float2 c)
 void CSMain(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
 {
     const uint jobIndex = groupId.x;
-    const srrhi::ClusterJob job = g_ComputeJobs[jobIndex];
+    const srrhi::ClusterJob job = g_ClusterJobs[jobIndex];
     const srrhi::ClusterRecord cluster = g_ClusterRecords[job.m_ClusterIndex];
     const srrhi::PerInstanceData instance = g_Instances[job.m_InstanceIndex];
     const uint streamBase = ClusterStreamBase(cluster);
