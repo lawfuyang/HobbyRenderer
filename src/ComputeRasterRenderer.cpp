@@ -81,6 +81,11 @@ namespace
         inputs.SetClusterGroupStates(g_Renderer.m_GeometryStreaming->GetGroupStateBuffer());
         inputs.SetClusterJobsSecond(common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
         inputs.SetClusterJobsMasked(common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
+        // OIT gather UAVs are placeholders here: this pass does not touch them.
+        inputs.SetOitHead(CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOitNodes(CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(srrhi::OitNode)));
+        inputs.SetOitCounter(CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOcclusionDepth(CommonResources::GetInstance().DefaultTextureBlack);
         return inputs;
     }
 }

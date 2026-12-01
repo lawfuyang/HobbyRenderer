@@ -3,6 +3,7 @@
 #include "Mesh.sr"
 #include "GPULight.sr"
 #include "Cluster.sr"
+#include "Oit.sr"
 
 cbuffer BasePassConstants
 {
@@ -35,6 +36,9 @@ cbuffer BasePassConstants
     // it and the resolve must not ask the texture, so it travels with the rest of the frame's view state.
     uint m_Width;
     uint m_Height;
+
+    // Linked-list OIT: the node-pool capacity the gather tests against (0 when OIT is off).
+    uint m_OitPoolCount;
 };
 
 srinput BasePassInputs
@@ -65,4 +69,15 @@ srinput BasePassInputs
 
     // The masked bucket's list, which the visibility ids' list 2 names. Same arrangement as ClusterJobsSecond.
     StructuredBuffer<ClusterJob>    ClusterJobsMasked;    // t20
+
+    // The opaque depth, which the linked-list OIT gather compares against explicitly: this draw's pipeline depth
+    // test is not enforced, so the gather rejects a fragment that sits behind the stored surface itself. Every
+    // other draw binds a dummy.
+    Texture2D<float>                OcclusionDepth;       // t18
+
+    // Linked-list OIT gather: one node-pool head per pixel, the node pool, and an atomic allocator. Bound to 1x1
+    // placeholders by every draw that is not the OIT gather.
+    RWStructuredBuffer<uint>        OitHead;              // u0
+    RWStructuredBuffer<OitNode>     OitNodes;             // u1
+    RWStructuredBuffer<uint>        OitCounter;           // u2
 };

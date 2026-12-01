@@ -205,6 +205,29 @@ void CommonResources::Initialize()
         BlendTargetWboitComposite.srcBlendAlpha = BF::One;
         BlendTargetWboitComposite.destBlendAlpha = BF::InvSrcAlpha;
         BlendTargetWboitComposite.blendOpAlpha = BO::Add;
+
+        // Linked-list OIT resolve: the pixel outputs (premultiplied colour C, transmittance T) and this blend gives
+        // C + T * background, i.e. the exact over-operator for the sorted transparent stack on top of the lit HDR.
+        BlendTargetOitResolve = nvrhi::BlendState::RenderTarget{};
+        BlendTargetOitResolve.blendEnable = true;
+        BlendTargetOitResolve.srcBlend = BF::One;
+        BlendTargetOitResolve.destBlend = BF::SrcAlpha;
+        BlendTargetOitResolve.blendOp = BO::Add;
+        BlendTargetOitResolve.srcBlendAlpha = BF::One;
+        BlendTargetOitResolve.destBlendAlpha = BF::Zero;
+        BlendTargetOitResolve.blendOpAlpha = BO::Add;
+
+        // A write that leaves the target untouched: src*0 + dst*1 == dst. The linked-list gather needs a colour
+        // attachment (a depth-only framebuffer does not depth-test reliably), so it points at HDR and discards
+        // every fragment through this blend.
+        BlendTargetDiscard = nvrhi::BlendState::RenderTarget{};
+        BlendTargetDiscard.blendEnable = true;
+        BlendTargetDiscard.srcBlend = BF::Zero;
+        BlendTargetDiscard.destBlend = BF::One;
+        BlendTargetDiscard.blendOp = BO::Add;
+        BlendTargetDiscard.srcBlendAlpha = BF::Zero;
+        BlendTargetDiscard.destBlendAlpha = BF::One;
+        BlendTargetDiscard.blendOpAlpha = BO::Add;
     }
 
     // Initialize common depth-stencil states

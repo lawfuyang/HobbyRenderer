@@ -101,6 +101,11 @@ public:
         inputs.SetClusterGroupStates(g_Renderer.m_GeometryStreaming->GetGroupStateBuffer());
         inputs.SetClusterJobsSecond(clusterJobsSecond);
         inputs.SetClusterJobsMasked(clusterJobsMasked);
+        // OIT gather UAVs are placeholders here: the resolve does not touch them.
+        inputs.SetOitHead(CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOitNodes(CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(srrhi::OitNode)));
+        inputs.SetOitCounter(CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOcclusionDepth(CommonResources::GetInstance().DefaultTextureBlack);
 
         // The ids, in their own register space.
         srrhi::VisibilityResolveInputs visInputs;

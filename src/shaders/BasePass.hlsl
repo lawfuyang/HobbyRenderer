@@ -290,4 +290,44 @@ WboitOut ForwardWboit_PSMain(VSOut input)
 }
 #endif // FORWARD_WBOIT
 
+#if defined(FORWARD_LISTOIT)
+static const RWStructuredBuffer<uint>           g_OitHead    = srrhi::BasePassInputs::GetOitHead();
+static const RWStructuredBuffer<srrhi::OitNode> g_OitNodes   = srrhi::BasePassInputs::GetOitNodes();
+static const RWStructuredBuffer<uint>           g_OitCounter = srrhi::BasePassInputs::GetOitCounter();
+static const Texture2D<float>                   g_OcclusionDepth = srrhi::BasePassInputs::GetOcclusionDepth();
+
+// Linked-list OIT gather: shades the fragment as the forward path does, then pushes it onto its pixel's list with its
+// camera distance. It writes the node pool through a UAV; the HDR colour attachment it is bound to is discarded by
+// BlendTargetDiscard, so the return value is unused.
+float4 ForwardListOit_PSMain(VSOut input) : SV_TARGET
+{
+    const uint2 px = uint2(input.Position.xy);
+
+    // This draw's pipeline depth test is not enforced, so the opaque depth is tested here instead: in the
+    // reversed-Z buffer a fragment behind the stored surface has a smaller depth and must be dropped.
+    if (input.Position.z < g_OcclusionDepth.Load(int3(px, 0)))
+    {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    const float4 color = ShadeForward(input);
+    const uint pixelIndex = px.y * g_PerFrame.m_Width + px.x;
+
+    uint nodeIdx = 0;
+    InterlockedAdd(g_OitCounter[0], 1, nodeIdx);
+    if (nodeIdx < g_PerFrame.m_OitPoolCount)
+    {
+        uint prevHead = 0xFFFFFFFFu;
+        InterlockedExchange(g_OitHead[pixelIndex], nodeIdx, prevHead);
+
+        srrhi::OitNode node;
+        node.color = color;
+        node.depth = length(g_PerFrame.m_CameraPos.xyz - input.worldPos);
+        node.next  = prevHead;
+        g_OitNodes[nodeIdx] = node;
+    }
+    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+#endif // FORWARD_LISTOIT
+
 #endif

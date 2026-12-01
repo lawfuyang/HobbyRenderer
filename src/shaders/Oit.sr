@@ -1,0 +1,10 @@
+// Per-pixel linked list of shaded transparent fragments (exact, order-independent OIT). A node stores the fragment's
+// lit colour and alpha exactly as the forward transparent shader produced them, a camera-distance sort key, and the
+// next node in the pixel's list.
+
+struct OitNode
+{
+    float4 color;   // lit colour (.rgb) and material alpha (.a)
+    float  depth;   // camera distance; the resolve sorts by it
+    uint   next;    // next node index, or 0xFFFFFFFF to end the list
+};

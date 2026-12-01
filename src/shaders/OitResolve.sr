@@ -1,0 +1,16 @@
+#include "Oit.sr"
+
+cbuffer OitResolveConstants
+{
+    uint m_Layers;   // per-pixel fragment cap
+    uint m_Width;    // pixels per row, to turn SV_Position into a list index
+    uint m_Pad0;
+    uint m_Pad1;
+};
+
+srinput OitResolveInputs
+{
+    StructuredBuffer<uint>          Head;    // t0: one list head per pixel (index = y * width + x)
+    StructuredBuffer<OitNode>       Nodes;   // t1: the node pool
+    OitResolveConstants m_Constants;
+};

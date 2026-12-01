@@ -10,6 +10,8 @@
 #include "shaders/srrhi/cpp/Cluster.h"
 #include "shaders/srrhi/cpp/ResizeToNextLowestPowerOfTwo.h"
 #include "shaders/srrhi/cpp/OitComposite.h"
+#include "shaders/srrhi/cpp/Oit.h"
+#include "shaders/srrhi/cpp/OitResolve.h"
 
 extern RGTextureHandle g_RG_DepthTexture;
 extern RGTextureHandle g_RG_HZBTexture;
@@ -155,6 +157,11 @@ public:
         // Weighted, Blended OIT gather targets (the transparent bucket when the WBOIT technique is selected).
         nvrhi::TextureHandle oitAccum;
         nvrhi::TextureHandle oitReveal;
+        // Linked-list OIT gather targets (when the list-OIT technique is selected).
+        nvrhi::BufferHandle oitHead;
+        nvrhi::BufferHandle oitNodes;
+        nvrhi::BufferHandle oitCounter;
+        uint32_t            oitPoolCount = 0;
     };
     
     virtual void Render(nvrhi::CommandListHandle commandList, const RenderGraph& renderGraph) override = 0;
@@ -663,13 +670,24 @@ protected:
         // Weighted, Blended OIT draws the transparent bucket into the weighted accum + reveal targets instead of
         // blending straight into the HDR colour.
         const bool bOitWboit = bUseAlphaBlend && g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
+        // Linked-list OIT gathers into a per-pixel node pool through a UAV instead of a colour target.
+        const bool bOitList = bUseAlphaBlend && g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit;
 
         const uint32_t effectiveDebugMode = uint32_t(Config::Get().m_DebugMode);
 
         // A cluster bucket writes the packed visibility id; the transparent bucket blends into the HDR colour, or
         // (Weighted, Blended OIT) accumulates into the weighted-colour and revealage targets.
         nvrhi::FramebufferHandle framebuffer;
-        if (bOitWboit)
+        if (bOitList)
+        {
+            // Linked-list OIT gathers through a UAV and writes no colour. Its pipeline depth test is not enforced,
+            // so the gather tests the opaque depth itself in the pixel shader and the depth texture is bound as a
+            // shader resource instead of a depth attachment. HDR is bound only to give the draw a colour target and
+            // every fragment is discarded via BlendTargetDiscard, leaving it untouched.
+            framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
+                nvrhi::FramebufferDesc().addColorAttachment(hdrColor));
+        }
+        else if (bOitWboit)
         {
             framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
                 nvrhi::FramebufferDesc()
@@ -691,7 +709,12 @@ protected:
         nvrhi::FramebufferInfoEx fbInfo;
         // One integer target for a cluster bucket. The depth and stencil state is the same on both paths, so the
         // stencil the deferred pass tests against still marks the same surfaces.
-        if (bOitWboit)
+        if (bOitList)
+        {
+            // The gather writes the node pool through a UAV; its colour attachment is discarded by the blend.
+            fbInfo.colorFormats = { Renderer::HDR_COLOR_FORMAT };
+        }
+        else if (bOitWboit)
         {
             fbInfo.colorFormats = { nvrhi::Format::RGBA16_FLOAT, nvrhi::Format::R16_FLOAT };
         }
@@ -699,7 +722,8 @@ protected:
         {
             fbInfo.colorFormats = { bDrawClusters ? nvrhi::Format::R32_UINT : Renderer::HDR_COLOR_FORMAT };
         }
-        fbInfo.setDepthFormat(Renderer::DEPTH_FORMAT);
+        if (!bOitList)
+            fbInfo.setDepthFormat(Renderer::DEPTH_FORMAT);
 
         const uint32_t w = g_Renderer.m_RHI->m_SwapchainExtent.x;
         const uint32_t h = g_Renderer.m_RHI->m_SwapchainExtent.y;
@@ -746,6 +770,7 @@ protected:
         cb.SetVisListIndex(args.m_VisListIndex);
         cb.SetWidth(w);
         cb.SetHeight(h);
+        cb.SetOitPoolCount(bOitList ? handles.oitPoolCount : 0u);
 
         commandList->writeBuffer(perFrameCB, &cb, sizeof(cb), 0);
 
@@ -778,6 +803,12 @@ protected:
         // Only the resolve decodes a list-1 id, so the raster draws never read this slot.
         inputs.SetClusterJobsSecond(common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
         inputs.SetClusterJobsMasked(common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
+        // Linked-list OIT UAVs: the real pool for the gather, 1x1 placeholders for every other draw.
+        inputs.SetOitHead(bOitList ? handles.oitHead : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOitNodes(bOitList ? handles.oitNodes : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(srrhi::OitNode)));
+        inputs.SetOitCounter(bOitList ? handles.oitCounter : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        // The gather's own depth test; a dummy black texture for every other draw.
+        inputs.SetOcclusionDepth(bOitList ? handles.depth : CommonResources::GetInstance().DefaultTextureBlack);
 
         nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(inputs);
 
@@ -794,11 +825,20 @@ protected:
                 renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAdditive;
                 renderState.blendState.targets[1] = CommonResources::GetInstance().BlendTargetWboitReveal;
             }
+            else if (bOitList)
+            {
+                // The gather writes nothing to its colour attachment.
+                renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetDiscard;
+            }
             else
             {
                 renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAlpha;
             }
-            renderState.depthStencilState = CommonResources::GetInstance().DepthRead;
+            // The linked-list gather has no depth attachment: it tests the opaque depth itself in its pixel shader.
+            if (bOitList)
+                renderState.depthStencilState = CommonResources::GetInstance().DepthDisabled;
+            else
+                renderState.depthStencilState = CommonResources::GetInstance().DepthRead;
         }
         else
         {
@@ -814,6 +854,8 @@ protected:
         // Only the transparent bucket reaches this: the cluster buckets all write visibility ids.
         const uint32_t psID = bOitWboit
             ? ShaderID::BASEPASS_FORWARDWBOIT_PSMAIN_FORWARD_WBOIT_FORWARD_TRANSPARENT_1_FORWARD_WBOIT_1
+            : bOitList
+            ? ShaderID::BASEPASS_FORWARDLISTOIT_PSMAIN_FORWARD_LISTOIT_FORWARD_LISTOIT_1_FORWARD_TRANSPARENT_1
             : ShaderID::BASEPASS_FORWARD_PSMAIN_FORWARD_TRANSPARENT_FORWARD_TRANSPARENT_1;
 
         if (bDrawClusters)
@@ -1264,6 +1306,9 @@ public:
         renderGraph.ReadTexture(g_RG_OpaqueColor);
         renderGraph.WriteTexture(g_RG_HDRColor);
         renderGraph.WriteTexture(g_RG_DepthTexture);
+        // The linked-list gather reads the opaque depth as a shader resource for its own depth test.
+        if (g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit)
+            renderGraph.ReadTexture(g_RG_DepthTexture);
 
         renderGraph.WriteBuffer(res.m_VisibleCountBuffer);
         renderGraph.WriteBuffer(res.m_VisibleIndirectBuffer);
@@ -1307,6 +1352,45 @@ public:
             renderGraph.ReadTexture(m_RG_WboitReveal);
         }
 
+        // Linked-list OIT storage: a per-pixel head, the node pool and an atomic allocator.
+        const bool bOitList = g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit;
+        if (bOitList)
+        {
+            const uint64_t pixels = uint64_t(width) * uint64_t(height);
+            const uint32_t pool = OitPoolCount();
+
+            RGBufferDesc headDesc;
+            headDesc.m_NvrhiDesc.setByteSize(pixels * sizeof(uint32_t))
+                .setStructStride(sizeof(uint32_t))
+                .setCanHaveUAVs(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
+                .setKeepInitialState(true)
+                .setDebugName("OIT_Head_RG");
+            renderGraph.DeclareBuffer(headDesc, m_RG_OitHead);
+
+            RGBufferDesc nodesDesc;
+            nodesDesc.m_NvrhiDesc.setByteSize(uint64_t(pool) * sizeof(srrhi::OitNode))
+                .setStructStride(sizeof(srrhi::OitNode))
+                .setCanHaveUAVs(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
+                .setKeepInitialState(true)
+                .setDebugName("OIT_Nodes_RG");
+            renderGraph.DeclareBuffer(nodesDesc, m_RG_OitNodes);
+
+            RGBufferDesc counterDesc;
+            counterDesc.m_NvrhiDesc.setByteSize(sizeof(uint32_t))
+                .setStructStride(sizeof(uint32_t))
+                .setCanHaveUAVs(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
+                .setKeepInitialState(true)
+                .setDebugName("OIT_Counter_RG");
+            renderGraph.DeclareBuffer(counterDesc, m_RG_OitCounter);
+
+            // Written by the gather (UAV), read by the resolve (SRV).
+            renderGraph.ReadBuffer(m_RG_OitHead);
+            renderGraph.ReadBuffer(m_RG_OitNodes);
+        }
+
         renderGraph.DeclareBuffer(RenderGraph::GetSPDAtomicCounterDesc("Transparent SPD Atomic Counter"), m_RG_SPDAtomicCounter);
         renderGraph.WriteBuffer(m_RG_SPDAtomicCounter);
 
@@ -1340,6 +1424,15 @@ public:
         {
             handles.oitAccum = renderGraph.GetTexture(m_RG_WboitAccum, RGResourceAccessMode::Write);
             handles.oitReveal = renderGraph.GetTexture(m_RG_WboitReveal, RGResourceAccessMode::Write);
+        }
+
+        const bool bOitList = g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit;
+        if (bOitList)
+        {
+            handles.oitHead = renderGraph.GetBuffer(m_RG_OitHead, RGResourceAccessMode::Write);
+            handles.oitNodes = renderGraph.GetBuffer(m_RG_OitNodes, RGResourceAccessMode::Write);
+            handles.oitCounter = renderGraph.GetBuffer(m_RG_OitCounter, RGResourceAccessMode::Write);
+            handles.oitPoolCount = OitPoolCount();
         }
 
         if (bClusters)
@@ -1380,6 +1473,11 @@ public:
             commandList->clearTextureFloat(handles.oitAccum, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
             commandList->clearTextureFloat(handles.oitReveal, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
         }
+        if (bOitList)
+        {
+            commandList->clearBufferUInt(handles.oitHead, 0xFFFFFFFFu);
+            commandList->clearBufferUInt(handles.oitCounter, 0u);
+        }
         RenderInstances(commandList, args, handles);
 
         // Resolve the weighted blend over the lit HDR: colour * (1 - reveal) + dst * reveal.
@@ -1403,14 +1501,44 @@ public:
             };
             g_Renderer.AddFullScreenPass(params);
         }
+
+        // Resolve the linked lists: sort each pixel's fragments nearest-first and composite them over the lit HDR.
+        if (bOitList)
+        {
+            PROFILE_GPU_SCOPED("OIT Resolve", commandList);
+
+            srrhi::OitResolveConstants rc;
+            rc.SetLayers(uint32_t(std::max(1, g_Renderer.m_OitLayers)));
+            rc.SetWidth(g_Renderer.m_RHI->m_SwapchainExtent.x);
+            nvrhi::BufferHandle resolveCB = g_Renderer.m_RHI->m_NvrhiDevice->createBuffer(
+                nvrhi::utils::CreateVolatileConstantBufferDesc((uint32_t)sizeof(rc), "OitResolveCB", 1));
+            commandList->writeBuffer(resolveCB, &rc, sizeof(rc), 0);
+
+            srrhi::OitResolveInputs inputs;
+            inputs.SetHead(handles.oitHead);
+            inputs.SetNodes(handles.oitNodes);
+            inputs.SetConstants(resolveCB);
+            nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(inputs);
+
+            nvrhi::FramebufferHandle fb = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
+                nvrhi::FramebufferDesc().addColorAttachment(handles.hdr));
+            nvrhi::BlendState::RenderTarget blend = CommonResources::GetInstance().BlendTargetOitResolve;
+            Renderer::RenderPassParams listParams{
+                .commandList    = commandList,
+                .shaderID       = ShaderID::OITRESOLVE_PSMAIN,
+                .bindingSetDesc = bset,
+                .framebuffer    = fb,
+                .blendState     = &blend
+            };
+            g_Renderer.AddFullScreenPass(listParams);
+        }
     }
 
     // The transparent bucket's cluster buffers are allocated and its traversal runs only when a consumer exists: a
     // non-forward OIT technique (later phases) or a cluster-counter readback this frame.
     bool NeedsTransparentClusters() const
     {
-        return g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit ||
-               Config::Get().m_ClusterStatsFrame == int(g_Renderer.m_FrameNumber) ||
+        return Config::Get().m_ClusterStatsFrame == int(g_Renderer.m_FrameNumber) ||
                g_Renderer.IsClusterCountersLive();
     }
 
@@ -1420,6 +1548,16 @@ private:
     RGBufferHandle m_RG_SPDAtomicCounter;
     RGTextureHandle m_RG_WboitAccum;
     RGTextureHandle m_RG_WboitReveal;
+    RGBufferHandle m_RG_OitHead;
+    RGBufferHandle m_RG_OitNodes;
+    RGBufferHandle m_RG_OitCounter;
+
+    // The node-pool capacity for the current --oit-pool-mb budget.
+    uint32_t OitPoolCount() const
+    {
+        const uint64_t bytes = uint64_t(std::max(1, g_Renderer.m_OitPoolMiB)) * 1024ull * 1024ull;
+        return uint32_t(std::max<uint64_t>(1ull, bytes / sizeof(srrhi::OitNode)));
+    }
 };
 
 class HZBGeneratorPhase2 : public IRenderer
