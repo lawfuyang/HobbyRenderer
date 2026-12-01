@@ -1,22 +1,23 @@
 # Order-Independent Transparency (OIT) — Implementation Plan
 
-Status: Section 1 (Prerequisites) **and Phase 1 (WBOIT) are implemented and verified**. Prerequisites:
-T0.1 (config switches), T0.2 (transparent cluster bucket), T0.3 (generated test scene); T0.2 gate passes
-(`--cluster-no-culling` cut match, 192 instances / 576 clusters). Phase 1: the transparent bucket gathers
-into weighted `accum` + `reveal` targets and a full-screen composite resolves them over HDR; verified with
-`--rendergraph-strict-access --rhidebug [--rhidebug-gpu]` (clean), RenderDoc `verify` (0 problems), PIX
-playback (exit 0) and per-pass timings (gather 0.44 ms, composite 0.05 ms). Note: the Phase-1 gather runs
-on the existing forward instanced transparent draw rather than a cluster mesh shader, because the
-full-interpolant cluster mesh shader (`ClusterBasePass.hlsl`) no longer exists; moving the gather onto the
-cluster path rides with the instancing removal. Phase 2 (list-OIT) is **implemented and verified** too: the
-transparent bucket gathers shaded fragments into a per-pixel linked list (per-pixel heads, a node pool and an
-atomic allocator; the UAVs ride in the base-pass binding set with dummy fallbacks) via the forward instanced
-draw, and a full-screen `OitResolve` sorts each pixel's list nearest-first and composites it over HDR with an
-exact `(One, SrcAlpha)` blend. Verified with `--rendergraph-strict-access --rhidebug [--rhidebug-gpu]`
-(0 errors), RenderDoc `verify` (0 problems; gather + `OIT Resolve`/`OitResolve_PSMain` present), PIX playback
-(exit 0) and timings (gather 0.40 ms, resolve 0.08 ms). Like Phase 1, the gather stores shaded fragments on
-the forward instanced path; the id-based deferred resolve that The-Forge uses awaits the cluster mesh-shader
-gather. The rest of this document remains the plan; it is the follow-up to
+Status: **complete**. The transparent bucket is Cluster-LOD-native per-pixel linked-list OIT; the instanced
+transparent path is deleted and WBOIT is removed — list-OIT is the only technique and the default.
+
+- Section 1 (Prerequisites) and the transparent cluster bucket (T0.2) are in place.
+- Phase 2 (list-OIT): the transparent bucket gathers shaded fragments into a per-pixel linked list (heads, a
+  node pool, an atomic allocator; the UAVs ride in the base-pass binding set with dummy fallbacks) and a
+  full-screen `OitResolve` sorts each list nearest-first and composites it over HDR with an exact
+  `(One, SrcAlpha)` blend.
+- Phase 3: the gather now runs on a cluster mesh shader (`ClusterOit.hlsl`, AS/MS emitting the full `VSOut`,
+  reusing `ForwardListOit_PSMain` as the mesh pipeline's pixel shader) instead of the forward instanced draw,
+  so the instanced transparent path is gone (RenderDoc: zero `DrawIndexedInstanced`; transparency is
+  `DispatchMesh`).
+- WBOIT (Phase 1) was implemented for the A/B and is now removed.
+
+Verified with `--rendergraph-strict-access --rhidebug [--rhidebug-gpu]` (0 D3D12/nvrhi errors), RenderDoc
+`verify` (0 problems) and `hazards` (only pre-existing findings), PIX playback (exit 0), and PIX
+`gpu__time_duration` on `spheres.gltf` (gather 1.03 ms, resolve 0.17 ms, TransparentPass 1.42 ms). The rest
+of this document is the design history; it follows on from
 `docs/order-independent-transparency-research-2026-11-30.md`.
 
 References used throughout:
