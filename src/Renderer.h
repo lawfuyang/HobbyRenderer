@@ -525,9 +525,7 @@ public:
     // Environment Lighting settings
     bool m_EnableSky = true;
 
-    // Order-independent transparency for the transparent bucket (read by the transparent pass). Forward keeps the
-    // sorted forward blend; the OIT paths consume the layer cap and node-pool budget in later phases.
-    TransparentTechnique m_TransparentTechnique = TransparentTechnique::Forward;
+    // Linked-list OIT for the transparent bucket (read by the transparent pass).
     int m_OitLayers = 8;
     int m_OitPoolMiB = 128;
 

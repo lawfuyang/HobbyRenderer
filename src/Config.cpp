@@ -155,8 +155,7 @@ void PrintHelp()
     SDL_Log("  --cluster-no-culling             Request every cluster of every visible instance");
     SDL_Log("  --cluster-debug <n>              Cluster debug view: 0 off, 1 clusters, 2 lod level (Debug Modes 11-12), 4 counters");
     SDL_Log("  --force-lod <n>                  Force the raster path's LOD index; -1 = automatic");
-    SDL_Log("  --transparent <forward|wboit|list>  Transparent bucket: sorted forward blend (default), WBOIT, or linked-list OIT");
-    SDL_Log("  --oit-layers <n>                 Per-pixel fragment cap for the OIT paths (default 8)");
+    SDL_Log("  --oit-layers <n>                 Per-pixel fragment cap for list-OIT (default 8)");
     SDL_Log("  --oit-pool-mb <MiB>              List-OIT node-pool budget in MiB (default 128)");
     SDL_Log("  --cluster-two-pass <0|1>         Re-test what the first cluster pass rejected against this frame's depth");
     SDL_Log("  --cluster-discrete-lod <0|1>     Draw instances whose cut fits one LOD level from that level alone (default 1)");
@@ -277,17 +276,6 @@ void Config::ParseCommandLine(int argc, char* argv[])
         else if (args.Is("--force-lod"))
         {
             ReadInt(args, cfg.m_ForcedLOD, "Raster LOD forced to");
-        }
-        else if (args.Is("--transparent"))
-        {
-            std::string value;
-            if (ReadString(args, value, "Transparent technique"))
-            {
-                if (value == "forward") cfg.m_TransparentTechnique = TransparentTechnique::Forward;
-                else if (value == "wboit") cfg.m_TransparentTechnique = TransparentTechnique::Wboit;
-                else if (value == "list") cfg.m_TransparentTechnique = TransparentTechnique::ListOit;
-                else SDL_Log("[Config] Unknown --transparent value '%s' (expected forward|wboit|list); keeping the current setting", value.c_str());
-            }
         }
         else if (args.Is("--oit-layers"))
         {

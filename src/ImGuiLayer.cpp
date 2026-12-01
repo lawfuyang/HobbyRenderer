@@ -131,18 +131,6 @@ void ImGuiLayer::UpdateFrame()
             ImGui::Checkbox("Enable Animations", &g_Renderer.m_EnableAnimations);
             ImGui::Checkbox("Enable RT Shadows", &g_Renderer.m_EnableRTShadows);
 
-            {
-                static const char* kTransparentModes[] = { "Forward (sorted)", "WBOIT", "List OIT" };
-                int transparentMode = static_cast<int>(g_Renderer.m_TransparentTechnique);
-                if (ImGui::Combo("Transparent", &transparentMode, kTransparentModes, IM_ARRAYSIZE(kTransparentModes)))
-                {
-                    g_Renderer.m_TransparentTechnique = static_cast<TransparentTechnique>(transparentMode);
-                }
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Order-independent transparency for the transparent bucket. Forward is the current\n"
-                        "sorted blend; WBOIT and List OIT are the order-independent paths (later phases).");
-            }
-
             if (ImGui::TreeNode("Path Tracer"))
             {
                 int maxBounces = (int)g_Renderer.m_PathTracerMaxBounces;

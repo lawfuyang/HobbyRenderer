@@ -443,13 +443,9 @@ bool Renderer::InitializeGPUStack(SDL_Window* window)
     m_bComputeRaster = Config::Get().m_bComputeRaster;
     SDL_Log("[Init] Compute software raster: %s (half-extent <= %.1f px)", m_bComputeRaster ? "on" : "off",
             static_cast<double>(Config::Get().m_ComputeRasterPixels));
-    m_TransparentTechnique = Config::Get().m_TransparentTechnique;
     m_OitLayers = Config::Get().m_OitLayers;
     m_OitPoolMiB = Config::Get().m_OitPoolMiB;
-    SDL_Log("[Init] Transparent technique: %s (OIT layers %d, pool %d MB)",
-            m_TransparentTechnique == TransparentTechnique::Forward ? "forward" :
-            m_TransparentTechnique == TransparentTechnique::Wboit ? "wboit" : "list",
-            m_OitLayers, m_OitPoolMiB);
+    SDL_Log("[Init] Transparent technique: list OIT (layers %d, pool %d MB)", m_OitLayers, m_OitPoolMiB);
     if (Config::Get().m_bNoTAA)
         m_bTAAEnabled = false;
     if (Config::Get().m_OmmDebugPrimitive >= 0 || Config::Get().m_OmmDumpMipsPrimitive >= 0)

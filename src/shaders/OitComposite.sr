@@ -1,5 +1,0 @@
-srinput OitCompositeInputs
-{
-    Texture2D<float4> Accum;   // t0, RGBA16F: weighted premultiplied colour sum
-    Texture2D<float4> Reveal;  // t1, R16F: product of (1 - alpha), read from .r
-};

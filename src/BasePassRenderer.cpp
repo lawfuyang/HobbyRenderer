@@ -9,7 +9,6 @@
 #include "shaders/srrhi/cpp/GPUCulling.h"
 #include "shaders/srrhi/cpp/Cluster.h"
 #include "shaders/srrhi/cpp/ResizeToNextLowestPowerOfTwo.h"
-#include "shaders/srrhi/cpp/OitComposite.h"
 #include "shaders/srrhi/cpp/Oit.h"
 #include "shaders/srrhi/cpp/OitResolve.h"
 
@@ -154,10 +153,7 @@ public:
         nvrhi::TextureHandle opaque;
         // The cluster draws write ids into this; it is the bucket's only colour target.
         nvrhi::TextureHandle visibility;
-        // Weighted, Blended OIT gather targets (the transparent bucket when the WBOIT technique is selected).
-        nvrhi::TextureHandle oitAccum;
-        nvrhi::TextureHandle oitReveal;
-        // Linked-list OIT gather targets (when the list-OIT technique is selected).
+        // Linked-list OIT gather targets for the transparent bucket.
         nvrhi::BufferHandle oitHead;
         nvrhi::BufferHandle oitNodes;
         nvrhi::BufferHandle oitCounter;
@@ -489,8 +485,11 @@ protected:
             Scene::kClusterBucketTransparent;
         data.SetMaxNodeRefs(scene.m_MaxClusterNodeCount[clusterBucket]);
         data.SetMaxGroupRefs(scene.m_MaxClusterGroupCount[clusterBucket]);
-        // The compute software raster's split: 0 leaves every cluster on the mesh path.
-        data.SetComputeRasterMaxPixels(g_Renderer.IsComputeRasterActive() ? Config::Get().m_ComputeRasterPixels : 0.0f);
+        // The compute software raster writes visibility ids, so it only serves the id buckets; the transparent
+        // gather is always on the mesh path.
+        data.SetComputeRasterMaxPixels((g_Renderer.IsComputeRasterActive() &&
+                                        args.m_AlphaMode != srrhi::CommonConsts::ALPHA_MODE_BLEND)
+            ? Config::Get().m_ComputeRasterPixels : 0.0f);
         data.SetStreamingEnabled(streaming != nullptr ? 1u : 0u);
         data.SetFrameIndex(streaming != nullptr ? streaming->GetFrameIndex() : 0u);
         data.SetMaxLoads(streaming != nullptr ? streaming->GetMaxLoads() : 0u);
@@ -664,21 +663,15 @@ protected:
         const bool bUseAlphaTest = (args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_MASK);
         const bool bUseAlphaBlend = (args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_BLEND);
 
-        // The cluster path serves the opaque and masked buckets only: the transparent bucket keeps the plain
-        // vertex-shader path, which can still be sorted per surface (docs/cluster-lod-implementation-plan.md §7).
+        // Every bucket draws through the cluster mesh path now: the opaque and masked buckets write the packed
+        // visibility id, and the transparent bucket gathers shaded fragments into its per-pixel list (list-OIT).
         const bool bDrawClusters = !bUseAlphaBlend;
-        // Weighted, Blended OIT draws the transparent bucket into the weighted accum + reveal targets instead of
-        // blending straight into the HDR colour.
-        const bool bOitWboit = bUseAlphaBlend && g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
-        // Linked-list OIT gathers into a per-pixel node pool through a UAV instead of a colour target.
-        const bool bOitList = bUseAlphaBlend && g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit;
+        const bool bOitGather = bUseAlphaBlend;
 
         const uint32_t effectiveDebugMode = uint32_t(Config::Get().m_DebugMode);
 
-        // A cluster bucket writes the packed visibility id; the transparent bucket blends into the HDR colour, or
-        // (Weighted, Blended OIT) accumulates into the weighted-colour and revealage targets.
         nvrhi::FramebufferHandle framebuffer;
-        if (bOitList)
+        if (bOitGather)
         {
             // Linked-list OIT gathers through a UAV and writes no colour. Its pipeline depth test is not enforced,
             // so the gather tests the opaque depth itself in the pixel shader and the depth texture is bound as a
@@ -687,42 +680,23 @@ protected:
             framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
                 nvrhi::FramebufferDesc().addColorAttachment(hdrColor));
         }
-        else if (bOitWboit)
-        {
-            framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
-                nvrhi::FramebufferDesc()
-                    .addColorAttachment(handles.oitAccum)
-                    .addColorAttachment(handles.oitReveal)
-                    .setDepthAttachment(depthTexture));
-        }
-        else if (bDrawClusters)
+        else
         {
             framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
                 nvrhi::FramebufferDesc().addColorAttachment(handles.visibility).setDepthAttachment(depthTexture));
         }
-        else
-        {
-            framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
-                nvrhi::FramebufferDesc().addColorAttachment(hdrColor).setDepthAttachment(depthTexture));
-        }
 
         nvrhi::FramebufferInfoEx fbInfo;
-        // One integer target for a cluster bucket. The depth and stencil state is the same on both paths, so the
-        // stencil the deferred pass tests against still marks the same surfaces.
-        if (bOitList)
+        if (bOitGather)
         {
             // The gather writes the node pool through a UAV; its colour attachment is discarded by the blend.
             fbInfo.colorFormats = { Renderer::HDR_COLOR_FORMAT };
         }
-        else if (bOitWboit)
-        {
-            fbInfo.colorFormats = { nvrhi::Format::RGBA16_FLOAT, nvrhi::Format::R16_FLOAT };
-        }
         else
         {
-            fbInfo.colorFormats = { bDrawClusters ? nvrhi::Format::R32_UINT : Renderer::HDR_COLOR_FORMAT };
+            fbInfo.colorFormats = { nvrhi::Format::R32_UINT };
         }
-        if (!bOitList)
+        if (!bOitGather)
             fbInfo.setDepthFormat(Renderer::DEPTH_FORMAT);
 
         const uint32_t w = g_Renderer.m_RHI->m_SwapchainExtent.x;
@@ -770,7 +744,7 @@ protected:
         cb.SetVisListIndex(args.m_VisListIndex);
         cb.SetWidth(w);
         cb.SetHeight(h);
-        cb.SetOitPoolCount(bOitList ? handles.oitPoolCount : 0u);
+        cb.SetOitPoolCount(bOitGather ? handles.oitPoolCount : 0u);
 
         commandList->writeBuffer(perFrameCB, &cb, sizeof(cb), 0);
 
@@ -791,7 +765,8 @@ protected:
         // declares for that slot, since that is what the descriptor's stride is checked against.
         const Scene& scene = g_Renderer.m_Scene;
         const CommonResources& common = CommonResources::GetInstance();
-        inputs.SetClusterJobs(bDrawClusters ? handles.clusterJobs : common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
+        // Every bucket reads cluster jobs now (the transparent gather traverses its own cut).
+        inputs.SetClusterJobs(handles.clusterJobs ? handles.clusterJobs : common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
         inputs.SetClusterRecords(scene.m_ClusterRecordBuffer ? scene.m_ClusterRecordBuffer
             : common.GetDummyStructuredSRV(sizeof(srrhi::ClusterRecord)));
         inputs.SetClusterStreamData(g_Renderer.m_GeometryStreaming ? g_Renderer.m_GeometryStreaming->GetStreamDataBuffer()
@@ -804,11 +779,11 @@ protected:
         inputs.SetClusterJobsSecond(common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
         inputs.SetClusterJobsMasked(common.GetDummyStructuredSRV(sizeof(srrhi::ClusterJob)));
         // Linked-list OIT UAVs: the real pool for the gather, 1x1 placeholders for every other draw.
-        inputs.SetOitHead(bOitList ? handles.oitHead : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
-        inputs.SetOitNodes(bOitList ? handles.oitNodes : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(srrhi::OitNode)));
-        inputs.SetOitCounter(bOitList ? handles.oitCounter : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOitHead(bOitGather ? handles.oitHead : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
+        inputs.SetOitNodes(bOitGather ? handles.oitNodes : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(srrhi::OitNode)));
+        inputs.SetOitCounter(bOitGather ? handles.oitCounter : CommonResources::GetInstance().GetDummyStructuredUAV(sizeof(uint32_t)));
         // The gather's own depth test; a dummy black texture for every other draw.
-        inputs.SetOcclusionDepth(bOitList ? handles.depth : CommonResources::GetInstance().DefaultTextureBlack);
+        inputs.SetOcclusionDepth(bOitGather ? handles.depth : CommonResources::GetInstance().DefaultTextureBlack);
 
         nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(inputs);
 
@@ -820,25 +795,10 @@ protected:
         
         if (args.m_AlphaMode == srrhi::CommonConsts::ALPHA_MODE_BLEND)
         {
-            if (bOitWboit)
-            {
-                renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAdditive;
-                renderState.blendState.targets[1] = CommonResources::GetInstance().BlendTargetWboitReveal;
-            }
-            else if (bOitList)
-            {
-                // The gather writes nothing to its colour attachment.
-                renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetDiscard;
-            }
-            else
-            {
-                renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetAlpha;
-            }
-            // The linked-list gather has no depth attachment: it tests the opaque depth itself in its pixel shader.
-            if (bOitList)
-                renderState.depthStencilState = CommonResources::GetInstance().DepthDisabled;
-            else
-                renderState.depthStencilState = CommonResources::GetInstance().DepthRead;
+            // The gather writes nothing to its colour attachment, and has no depth attachment: it tests the opaque
+            // depth itself in its pixel shader.
+            renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetDiscard;
+            renderState.depthStencilState = CommonResources::GetInstance().DepthDisabled;
         }
         else
         {
@@ -851,61 +811,42 @@ protected:
             renderState.depthStencilState.stencilRefValue = 1;
         }
 
-        // Only the transparent bucket reaches this: the cluster buckets all write visibility ids.
-        const uint32_t psID = bOitWboit
-            ? ShaderID::BASEPASS_FORWARDWBOIT_PSMAIN_FORWARD_WBOIT_FORWARD_TRANSPARENT_1_FORWARD_WBOIT_1
-            : bOitList
-            ? ShaderID::BASEPASS_FORWARDLISTOIT_PSMAIN_FORWARD_LISTOIT_FORWARD_LISTOIT_1_FORWARD_TRANSPARENT_1
-            : ShaderID::BASEPASS_FORWARD_PSMAIN_FORWARD_TRANSPARENT_FORWARD_TRANSPARENT_1;
+        // Every bucket draws through the cluster mesh path; only the pipeline (and so the pixel shader) differs.
+        nvrhi::MeshletPipelineDesc clusterPipelineDesc;
+        clusterPipelineDesc.renderState = renderState;
+        clusterPipelineDesc.bindingLayouts = { layout, g_Renderer.GetStaticTextureBindingLayout(), g_Renderer.GetStaticSamplerBindingLayout() };
 
         if (bDrawClusters)
         {
-            nvrhi::MeshletPipelineDesc clusterPipelineDesc;
-            // The mesh shader emits the reduced vertex output and the per-primitive ids, and the pixel shader writes
-            // the packed id. The masked bucket gets the variant that resolves its alpha test in the raster.
+            // Opaque / masked: the mesh shader emits the reduced vertex output and the per-primitive ids, and the
+            // pixel shader writes the packed visibility id (the masked bucket resolves its alpha test in the raster).
             const uint32_t visPsID = bUseAlphaTest ? ShaderID::CLUSTERVIS_PSMAINALPHATEST_ALPHATEST_ALPHA_TEST_1
                                                    : ShaderID::CLUSTERVIS_PSMAIN;
             clusterPipelineDesc.AS = g_Renderer.GetShaderHandle(ShaderID::CLUSTERVIS_ASMAIN);
             clusterPipelineDesc.MS = g_Renderer.GetShaderHandle(ShaderID::CLUSTERVIS_MSMAIN);
             clusterPipelineDesc.PS = g_Renderer.GetShaderHandle(visPsID);
-            clusterPipelineDesc.renderState = renderState;
-            clusterPipelineDesc.bindingLayouts = { layout, g_Renderer.GetStaticTextureBindingLayout(), g_Renderer.GetStaticSamplerBindingLayout() };
-
-            nvrhi::MeshletState meshState;
-            meshState.framebuffer = framebuffer;
-            meshState.pipeline = g_Renderer.GetOrCreateMeshletPipeline(clusterPipelineDesc, fbInfo);
-            meshState.bindings = { bindingSet, g_Renderer.GetStaticTextureDescriptorTable(), g_Renderer.GetStaticSamplerDescriptorTable() };
-            meshState.viewport = viewportState;
-            meshState.indirectParams = handles.clusterIndirect;
-
-            commandList->setMeshletState(meshState);
-            // One DispatchMesh over the visible-cluster list; ClusterBuildArgs wrote that count into the args. The
-            // scope is the capture vocabulary the resolve work keys on.
-            PROFILE_GPU_SCOPED("VisibilityRaster", commandList);
-            commandList->dispatchMeshIndirect(args.m_ClusterIndirectOffset, 1);
         }
         else
         {
-            nvrhi::GraphicsPipelineDesc pipelineDesc;
-            pipelineDesc.VS = g_Renderer.GetShaderHandle(ShaderID::BASEPASS_VSMAIN);
-            pipelineDesc.PS = g_Renderer.GetShaderHandle(psID);
-            pipelineDesc.primType = nvrhi::PrimitiveType::TriangleList;
-            pipelineDesc.renderState = renderState;
-            pipelineDesc.bindingLayouts = { layout, g_Renderer.GetStaticTextureBindingLayout(), g_Renderer.GetStaticSamplerBindingLayout() };
-
-            nvrhi::GraphicsState state;
-            state.framebuffer = framebuffer;
-            state.viewport = viewportState;
-            state.indexBuffer = nvrhi::IndexBufferBinding{ g_Renderer.m_Scene.m_IndexBuffer, nvrhi::Format::R32_UINT, 0 };
-            state.bindings = { bindingSet, g_Renderer.GetStaticTextureDescriptorTable(), g_Renderer.GetStaticSamplerDescriptorTable() };
-            state.pipeline = g_Renderer.GetOrCreateGraphicsPipeline(pipelineDesc, fbInfo);
-            state.indirectParams = handles.visibleIndirect;
-            commandList->setGraphicsState(state);
-
-            // One command per instance; culled instances are left as all-zero (zero-instance)
-            // entries by the per-pass clear, so no count buffer is needed.
-            commandList->drawIndexedIndirect(0, args.m_NumInstances);
+            // Transparent: the same cluster expansion, but the mesh shader emits the full VSOut and the gather
+            // pixel shader shades each fragment and pushes it onto its pixel's list.
+            clusterPipelineDesc.AS = g_Renderer.GetShaderHandle(ShaderID::CLUSTEROIT_ASMAIN);
+            clusterPipelineDesc.MS = g_Renderer.GetShaderHandle(ShaderID::CLUSTEROIT_MSMAIN);
+            clusterPipelineDesc.PS = g_Renderer.GetShaderHandle(
+                ShaderID::BASEPASS_FORWARDLISTOIT_PSMAIN_FORWARD_LISTOIT_FORWARD_LISTOIT_1_FORWARD_TRANSPARENT_1);
         }
+
+        nvrhi::MeshletState meshState;
+        meshState.framebuffer = framebuffer;
+        meshState.pipeline = g_Renderer.GetOrCreateMeshletPipeline(clusterPipelineDesc, fbInfo);
+        meshState.bindings = { bindingSet, g_Renderer.GetStaticTextureDescriptorTable(), g_Renderer.GetStaticSamplerDescriptorTable() };
+        meshState.viewport = viewportState;
+        meshState.indirectParams = handles.clusterIndirect;
+
+        commandList->setMeshletState(meshState);
+        // One DispatchMesh over the visible-cluster list; ClusterBuildArgs wrote that count into the args.
+        PROFILE_GPU_SCOPED(bOitGather ? "OIT Gather" : "VisibilityRaster", commandList);
+        commandList->dispatchMeshIndirect(args.m_ClusterIndirectOffset, 1);
     }
 
     void PrepareRenderingData(Matrix& outView, Matrix& outViewProjForCulling, Vector4 outFrustumPlanes[6])
@@ -1253,23 +1194,14 @@ public:
 class TransparentPassRenderer : public BasePassRendererBase
 {
 public:
-    // The transparent bucket stays on the vertex-shader path, on purpose:
-    // - Correct blending needs a back-to-front surface order, and a per-cluster mesh-shader list is unordered: the
-    //   clusters would blend into each other in whatever order the traversal happened to append them.
-    // - The bucket is where per-instance LOD still makes sense: one instance is one draw, so it can be sorted and
-    //   LOD'd as a whole without splitting it into clusters.
-    // Phase 5's geometry streaming and the OIT pass this bucket is slated for will replace it; until then it runs
-    // the same code and the same per-instance LOD as the pre-cluster baseline, which is what V3.2 checks.
+    // List-OIT is the only transparent technique: the bucket always gathers through its own cluster traversal and
+    // a full-screen resolve composites the per-pixel lists over the lit HDR.
     bool Setup(RenderGraph& renderGraph) override
     {
         
 
         BasePassResources& res = Resources();
-        // The transparent bucket only allocates and traverses cluster buffers when something consumes them (a
-        // non-forward technique or a cluster-counter readback); the plain forward path then stays allocation- and
-        // image-identical to the pre-OIT baseline.
-        const bool bClusters = NeedsTransparentClusters();
-        res.DeclareResources(renderGraph, GetName(), bClusters ? static_cast<int>(Scene::kClusterBucketTransparent) : Scene::kClusterBucketNone);
+        res.DeclareResources(renderGraph, GetName(), static_cast<int>(Scene::kClusterBucketTransparent));
 
         const uint32_t width = g_Renderer.m_RHI->m_SwapchainExtent.x;
         const uint32_t height = g_Renderer.m_RHI->m_SwapchainExtent.y;
@@ -1305,10 +1237,8 @@ public:
         renderGraph.ReadTexture(g_RG_HDRColor);
         renderGraph.ReadTexture(g_RG_OpaqueColor);
         renderGraph.WriteTexture(g_RG_HDRColor);
-        renderGraph.WriteTexture(g_RG_DepthTexture);
-        // The linked-list gather reads the opaque depth as a shader resource for its own depth test.
-        if (g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit)
-            renderGraph.ReadTexture(g_RG_DepthTexture);
+        // The gather reads the opaque depth as a shader resource for its own depth test; it never writes depth.
+        renderGraph.ReadTexture(g_RG_DepthTexture);
 
         renderGraph.WriteBuffer(res.m_VisibleCountBuffer);
         renderGraph.WriteBuffer(res.m_VisibleIndirectBuffer);
@@ -1321,40 +1251,11 @@ public:
             renderGraph.WriteBuffer(res.m_OccludedIndirectBuffer);
         }
 
-        if (bClusters)
-        {
-            WriteClusterBuffers(renderGraph);
-            renderGraph.ReadBuffer(res.m_ClusterIndirectBuffer);
-        }
-
-        // Weighted, Blended OIT targets: the gather accumulates into these and the composite resolves them over HDR.
-        const bool bWboit = g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
-        if (bWboit)
-        {
-            RGTextureDesc accumDesc;
-            accumDesc.m_NvrhiDesc.width = width;
-            accumDesc.m_NvrhiDesc.height = height;
-            accumDesc.m_NvrhiDesc.format = nvrhi::Format::RGBA16_FLOAT;
-            accumDesc.m_NvrhiDesc.isRenderTarget = true;
-            accumDesc.m_NvrhiDesc.debugName = "WBOIT_Accum_RG";
-            accumDesc.m_NvrhiDesc.initialState = nvrhi::ResourceStates::ShaderResource;
-            accumDesc.m_NvrhiDesc.setClearValue(nvrhi::Color(0.f, 0.f, 0.f, 0.f));
-            renderGraph.DeclareTexture(accumDesc, m_RG_WboitAccum);
-
-            RGTextureDesc revealDesc = accumDesc;
-            revealDesc.m_NvrhiDesc.format = nvrhi::Format::R16_FLOAT;
-            revealDesc.m_NvrhiDesc.debugName = "WBOIT_Reveal_RG";
-            revealDesc.m_NvrhiDesc.setClearValue(nvrhi::Color(1.f, 0.f, 0.f, 0.f));
-            renderGraph.DeclareTexture(revealDesc, m_RG_WboitReveal);
-
-            // Written by the gather and sampled by the composite in this same pass.
-            renderGraph.ReadTexture(m_RG_WboitAccum);
-            renderGraph.ReadTexture(m_RG_WboitReveal);
-        }
+        // The transparent bucket always traverses its clusters, so its buffers are always written and read.
+        WriteClusterBuffers(renderGraph);
+        renderGraph.ReadBuffer(res.m_ClusterIndirectBuffer);
 
         // Linked-list OIT storage: a per-pixel head, the node pool and an atomic allocator.
-        const bool bOitList = g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit;
-        if (bOitList)
         {
             const uint64_t pixels = uint64_t(width) * uint64_t(height);
             const uint32_t pool = OitPoolCount();
@@ -1414,26 +1315,15 @@ public:
         handles.occludedIndices = g_Renderer.m_EnableOcclusionCulling ? renderGraph.GetBuffer(res.m_OccludedIndicesBuffer, RGResourceAccessMode::Write) : nullptr;
         handles.occludedIndirect = g_Renderer.m_EnableOcclusionCulling ? renderGraph.GetBuffer(res.m_OccludedIndirectBuffer, RGResourceAccessMode::Write) : nullptr;
 
-        handles.depth = renderGraph.GetTexture(g_RG_DepthTexture, RGResourceAccessMode::Write);
+        handles.depth = renderGraph.GetTexture(g_RG_DepthTexture, RGResourceAccessMode::Read);
         handles.hzb = g_Renderer.m_EnableOcclusionCulling ? renderGraph.GetTexture(g_RG_HZBTexture, RGResourceAccessMode::Read) : nullptr;
         handles.hdr = renderGraph.GetTexture(g_RG_HDRColor, RGResourceAccessMode::Read);
         handles.opaque = renderGraph.GetTexture(g_RG_OpaqueColor, RGResourceAccessMode::Write);
 
-        const bool bWboit = g_Renderer.m_TransparentTechnique == TransparentTechnique::Wboit;
-        if (bWboit)
-        {
-            handles.oitAccum = renderGraph.GetTexture(m_RG_WboitAccum, RGResourceAccessMode::Write);
-            handles.oitReveal = renderGraph.GetTexture(m_RG_WboitReveal, RGResourceAccessMode::Write);
-        }
-
-        const bool bOitList = g_Renderer.m_TransparentTechnique == TransparentTechnique::ListOit;
-        if (bOitList)
-        {
-            handles.oitHead = renderGraph.GetBuffer(m_RG_OitHead, RGResourceAccessMode::Write);
-            handles.oitNodes = renderGraph.GetBuffer(m_RG_OitNodes, RGResourceAccessMode::Write);
-            handles.oitCounter = renderGraph.GetBuffer(m_RG_OitCounter, RGResourceAccessMode::Write);
-            handles.oitPoolCount = OitPoolCount();
-        }
+        handles.oitHead = renderGraph.GetBuffer(m_RG_OitHead, RGResourceAccessMode::Write);
+        handles.oitNodes = renderGraph.GetBuffer(m_RG_OitNodes, RGResourceAccessMode::Write);
+        handles.oitCounter = renderGraph.GetBuffer(m_RG_OitCounter, RGResourceAccessMode::Write);
+        handles.oitPoolCount = OitPoolCount();
 
         if (bClusters)
             FetchClusterHandles(renderGraph, handles);
@@ -1463,47 +1353,15 @@ public:
         args.m_BackFaceCull = true;
 
         PerformOcclusionCulling(commandList, args, handles);
-        // The transparent bucket's own cluster traversal, when a consumer needs its cut (a list-OIT gather or a
-        // cluster-counter readback). The WBOIT gather runs on the forward instanced path and needs no cluster cut.
+        // The transparent bucket's own cluster traversal builds the cut the gather expands.
         if (bClusters)
             PerformClusterTraversal(commandList, args, handles, false);
 
-        if (bWboit)
-        {
-            commandList->clearTextureFloat(handles.oitAccum, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
-            commandList->clearTextureFloat(handles.oitReveal, nvrhi::AllSubresources, nvrhi::Color(1.f, 0.f, 0.f, 0.f));
-        }
-        if (bOitList)
-        {
-            commandList->clearBufferUInt(handles.oitHead, 0xFFFFFFFFu);
-            commandList->clearBufferUInt(handles.oitCounter, 0u);
-        }
+        commandList->clearBufferUInt(handles.oitHead, 0xFFFFFFFFu);
+        commandList->clearBufferUInt(handles.oitCounter, 0u);
         RenderInstances(commandList, args, handles);
 
-        // Resolve the weighted blend over the lit HDR: colour * (1 - reveal) + dst * reveal.
-        if (bWboit)
-        {
-            PROFILE_GPU_SCOPED("WBOIT Composite", commandList);
-            srrhi::OitCompositeInputs inputs;
-            inputs.SetAccum(handles.oitAccum);
-            inputs.SetReveal(handles.oitReveal);
-            nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(inputs);
-            bset.addItem(nvrhi::BindingSetItem::Sampler(0, CommonResources::GetInstance().PointClamp));
-            nvrhi::FramebufferHandle fb = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(
-                nvrhi::FramebufferDesc().addColorAttachment(handles.hdr));
-            nvrhi::BlendState::RenderTarget blend = CommonResources::GetInstance().BlendTargetWboitComposite;
-            Renderer::RenderPassParams params{
-                .commandList    = commandList,
-                .shaderID       = ShaderID::OITCOMPOSITE_PSMAIN,
-                .bindingSetDesc = bset,
-                .framebuffer    = fb,
-                .blendState     = &blend
-            };
-            g_Renderer.AddFullScreenPass(params);
-        }
-
         // Resolve the linked lists: sort each pixel's fragments nearest-first and composite them over the lit HDR.
-        if (bOitList)
         {
             PROFILE_GPU_SCOPED("OIT Resolve", commandList);
 
@@ -1534,20 +1392,16 @@ public:
         }
     }
 
-    // The transparent bucket's cluster buffers are allocated and its traversal runs only when a consumer exists: a
-    // non-forward OIT technique (later phases) or a cluster-counter readback this frame.
+    // The transparent bucket is always a cluster bucket now (list-OIT is the only technique).
     bool NeedsTransparentClusters() const
     {
-        return Config::Get().m_ClusterStatsFrame == int(g_Renderer.m_FrameNumber) ||
-               g_Renderer.IsClusterCountersLive();
+        return true;
     }
 
     const char* GetName() const override { return "TransparentPass"; }
 
 private:
     RGBufferHandle m_RG_SPDAtomicCounter;
-    RGTextureHandle m_RG_WboitAccum;
-    RGTextureHandle m_RG_WboitReveal;
     RGBufferHandle m_RG_OitHead;
     RGBufferHandle m_RG_OitNodes;
     RGBufferHandle m_RG_OitCounter;

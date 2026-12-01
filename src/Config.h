@@ -1,16 +1,5 @@
 #pragma once
 
-
-
-// How the transparent bucket is rendered. Forward is the baseline (sorted per-instance blend); Wboit and ListOit
-// are the order-independent paths (docs/order-independent-transparency-implementation-plan-2026-11-30.md).
-enum class TransparentTechnique
-{
-    Forward = 0,
-    Wboit = 1,
-    ListOit = 2,
-};
-
 struct Config
 {
     // Graphics settings
@@ -137,12 +126,9 @@ struct Config
     // forward-drawn (transparent) instance uses.
     int m_ForcedLOD = -1;
 
-    // Order-independent transparency for the transparent bucket. Forward keeps the current sorted forward blend
-    // (the baseline). Wboit accumulates weighted colour + revealage; ListOit builds a deferred per-pixel id list.
-    // The OIT passes consume this in later phases; this build parses it and exposes the switch.
-    TransparentTechnique m_TransparentTechnique = TransparentTechnique::Forward;
-    int m_OitLayers = 8;     // per-pixel fragment cap for the OIT paths
-    int m_OitPoolMiB = 128;  // node-pool budget for list-OIT (MiB)
+    // Linked-list OIT for the transparent bucket (the only technique).
+    int m_OitLayers = 8;     // per-pixel fragment cap
+    int m_OitPoolMiB = 128;  // node-pool budget (MiB)
 
     // Opens the Phase 5 texel-classification view on this primitive index (0 = the first primitive). The panel
     // exposes the same controls; this exists so a screenshot run can be scripted.
