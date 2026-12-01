@@ -14,6 +14,10 @@ cbuffer PathTracerConstants
     float2 m_Jitter;
     float3 m_SunDirection;
     float m_CosSunAngularRadius;
+    uint m_EmissiveTriangleLightCount;
+    // Sum of the emissive triangles' selection weights: the solid-angle pdf of a sample divides by it, so the
+    // shader has to see exactly the total the host normalised the alias table against.
+    float m_EmissiveTriangleSelectionTotal;
 };
 
 srinput PathTracerInputs
@@ -27,6 +31,12 @@ srinput PathTracerInputs
     StructuredBuffer<MaterialConstants> Materials;   // t4
     StructuredBuffer<uint> Indices;                  // t5
     StructuredBuffer<VertexQuantized> Vertices;      // t6
+    // Emissive triangles as (instance, primitive), LOD 0, one entry per triangle. Sampled directly by the
+    // path tracer because the analytic light list does not hold them.
+    StructuredBuffer<uint2> EmissiveTriangleLights;  // t7
+    // Vose alias table parallel to the list: .x is the probability of keeping the bin itself and .y the
+    // triangle to take instead, so a weighted pick costs one fetch.
+    StructuredBuffer<float2> EmissiveTriangleAlias;  // t8
     RWTexture2D<float4> Output;                      // u0
     RWTexture2D<float4> Accumulation;                // u1
 };
