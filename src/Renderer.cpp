@@ -1469,6 +1469,10 @@ void Renderer::ApplyRenderingModeDefaults(RenderingMode mode)
             m_IndirectLightingTechnique = srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_NONE;
             break;
     }
+
+    // The raster path leaves reduced cluster LODs in the TLAS instance descriptions; a mode that traces LOD 0 has to
+    // be handed the acceleration structures the scene was built with.
+    m_bRestoreLOD0TLAS = true;
 }
 
 void Renderer::UpdateOmmDebugTexture()
@@ -1655,6 +1659,9 @@ void Renderer::ScheduleAndRunAllRenderers()
     if (m_Mode == RenderingMode::ReferencePathTracer)
     {
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("ClearRenderer"));
+        // The path tracer traces the LOD 0 acceleration structures, and no other pass in this mode touches them:
+        // this one exists so a mode switch can put the pre-patch instance descriptions back (see TLASRenderer).
+        m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("TLASRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("PathTracerRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("HDRRenderer"));
     }

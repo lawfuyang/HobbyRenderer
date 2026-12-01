@@ -220,6 +220,15 @@ public:
         if (!scene.m_TLAS || !scene.m_RTInstanceDescBuffer || scene.m_RTInstanceDescs.empty())
             return false;
 
+        // The reference path tracer traces the LOD 0 acceleration structures the scene was loaded with, because it
+        // reads the vertex and index buffers at LOD 0's offsets. Patching an instance to a reduced cluster LOD
+        // therefore hands it triangles of a different mesh level, which shades as scattered, wrongly-lit triangles.
+        // The patch leaves those addresses in the GPU copy of the instance descriptions, and nothing in this mode
+        // rebuilds the TLAS, so the one thing this pass still has to do here is put every instance back on the LOD 0
+        // acceleration structure it was created with - once, when the mode was entered.
+        if (g_Renderer.m_Mode == RenderingMode::ReferencePathTracer)
+            return g_Renderer.m_bRestoreLOD0TLAS;
+
         // The TLAS is only consumed by ray tracing. With RTXDI, SHARC and RT shadows all out of the frame, the
         // per-frame LOD patch and rebuild have no reader and are pure cost.
         if (!g_Renderer.IsRTShadowEnabled() && !g_Renderer.IsReSTIRDIUsed() && !g_Renderer.IsSHARCUsed())
@@ -232,6 +241,20 @@ public:
     {
         
         Scene& scene = g_Renderer.m_Scene;
+
+        // The CPU copy of the instance descriptions still names each instance's LOD 0 accel struct: only the GPU copy
+        // is rewritten by the patch below. Uploading it and rebuilding is what undoes a raster frame's LOD choice.
+        if (g_Renderer.m_Mode == RenderingMode::ReferencePathTracer)
+        {
+            PROFILE_GPU_SCOPED("TLAS LOD 0 Restore", commandList);
+
+            commandList->writeBuffer(scene.m_RTInstanceDescBuffer, scene.m_RTInstanceDescs.data(),
+                                     scene.m_RTInstanceDescs.size() * sizeof(nvrhi::rt::InstanceDesc));
+            commandList->buildTopLevelAccelStructFromBuffer(scene.m_TLAS, scene.m_RTInstanceDescBuffer, 0,
+                                                            (uint32_t)scene.m_RTInstanceDescs.size());
+            g_Renderer.m_bRestoreLOD0TLAS = false;
+            return;
+        }
 
         // ── TLAS Patch ────────────────────────────────────────────────────────
         // Dispatch TLASPatch_CS to write the correct per-LOD BLAS address and

@@ -253,6 +253,10 @@ public:
     // RT shadows belong to the lit image, which a debug view replaces; the rays are pure cost there.
     bool IsRTShadowEnabled() const { return m_EnableRTShadows && !IsDebugViewActive(); }
 
+    // Set whenever the rendering mode changes. The cluster LOD patch rewrites the TLAS instance descriptions every
+    // raster frame, so entering a mode that traces LOD 0 geometry has to rebuild the TLAS from the CPU copy first.
+    bool m_bRestoreLOD0TLAS = false;
+
     // Apply per-mode defaults for features that vary by rendering mode
     // (RT shadows, ReSTIR DI, indirect lighting technique).
     void ApplyRenderingModeDefaults(RenderingMode mode);
