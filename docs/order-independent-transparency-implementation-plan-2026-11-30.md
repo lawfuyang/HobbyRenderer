@@ -8,8 +8,16 @@ into weighted `accum` + `reveal` targets and a full-screen composite resolves th
 playback (exit 0) and per-pass timings (gather 0.44 ms, composite 0.05 ms). Note: the Phase-1 gather runs
 on the existing forward instanced transparent draw rather than a cluster mesh shader, because the
 full-interpolant cluster mesh shader (`ClusterBasePass.hlsl`) no longer exists; moving the gather onto the
-cluster path rides with the instancing removal. Phase 2 (list-OIT) is not started. The rest of this document
-remains the plan; it is the follow-up to `docs/order-independent-transparency-research-2026-11-30.md`.
+cluster path rides with the instancing removal. Phase 2 (list-OIT) is **implemented and verified** too: the
+transparent bucket gathers shaded fragments into a per-pixel linked list (per-pixel heads, a node pool and an
+atomic allocator; the UAVs ride in the base-pass binding set with dummy fallbacks) via the forward instanced
+draw, and a full-screen `OitResolve` sorts each pixel's list nearest-first and composites it over HDR with an
+exact `(One, SrcAlpha)` blend. Verified with `--rendergraph-strict-access --rhidebug [--rhidebug-gpu]`
+(0 errors), RenderDoc `verify` (0 problems; gather + `OIT Resolve`/`OitResolve_PSMain` present), PIX playback
+(exit 0) and timings (gather 0.40 ms, resolve 0.08 ms). Like Phase 1, the gather stores shaded fragments on
+the forward instanced path; the id-based deferred resolve that The-Forge uses awaits the cluster mesh-shader
+gather. The rest of this document remains the plan; it is the follow-up to
+`docs/order-independent-transparency-research-2026-11-30.md`.
 
 References used throughout:
 
