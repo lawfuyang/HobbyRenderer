@@ -2,8 +2,8 @@
 
 A real-time renderer built in C++20 on Direct3D 12, with an NVIDIA RTX feature set: ReSTIR
 direct and indirect illumination, a spatial-hash radiance cache, NRD denoising, ray-traced shadows,
-opacity micromaps, GPU-driven cluster-LOD geometry with a visibility buffer, and sampler-feedback virtual
-texturing.
+opacity micromaps, GPU-driven cluster-LOD geometry with a visibility buffer, per-pixel linked-list
+order-independent transparency, and sampler-feedback virtual texturing.
 
 <img width="1600" height="900" alt="screenshot" src="https://github.com/user-attachments/assets/241f11a4-709c-4598-a0d2-2364fb758e73" />
 <img width="1600" height="900" alt="screenshot" src="https://github.com/user-attachments/assets/d8f3c499-4f13-4549-8c5e-dd43b4b3b963" />
@@ -54,8 +54,8 @@ texturing.
   over the survivors, cone/silhouette culling, and per-instance LOD selection
 - **Hierarchical Z-buffer**: built with AMD FidelityFX Single Pass Downsampler (min reduction)
 - **Hierarchical LOD**: up to 8 levels generated with meshoptimizer progressive simplification, plus
-  vertex quantization. The cluster LOD DAG below replaces it for opaque and masked geometry; this per-mesh
-  chain now serves the transparent bucket and ray tracing
+  vertex quantization. The cluster LOD DAG below replaces it for opaque, masked and transparent geometry;
+  this per-mesh chain now serves ray tracing
 - **Multi-LOD acceleration structures**: per-LOD BLAS with a `TLASPatch` compute pass keeping the TLAS
   instance addresses current as LODs change. When the cluster path draws, the LOD it patches is the one
   the cluster traversal classified, so rays and rasterisation consume the same geometry
@@ -84,7 +84,8 @@ texturing.
   device
 - **One mesh-shader workgroup per cluster**: `DispatchMeshIndirect` over the visible-cluster list, the mesh
   shader decoding a cluster's packed micro-indices into a 32-bit visibility id per pixel. Opaque and masked
-  draw through it; the transparent bucket keeps the vertex-shader forward path until OIT lands
+  draw through it; the transparent bucket's mesh shader gathers each fragment into its per-pixel list
+  (list OIT) instead of writing an id
 - **Per-cluster culling**: each cluster's own bounding sphere is tested against the HZB (a group spans
   several clusters, so its sphere is rarely occluded), sub-pixel clusters are dropped outright, and
   `--cluster-two-pass <0|1>` records what occlusion alone rejected so a second pass can revive it against
@@ -107,8 +108,13 @@ texturing.
 - **PBR**: metallic/roughness workflow with normal, ORM and emissive maps;
   `KHR_materials_pbrSpecularGlossiness` is converted on import; IOR, transmission, thickness,
   attenuation distance/colour and thin-surface flags
-- **Transparency**: forward pass for transparent geometry with transmission, spectral attenuation and
-  volumetric absorption
+- **Order-independent transparency (list OIT)**: the transparent bucket is Cluster-LOD-native. A mesh shader
+  gathers each shaded fragment into a per-pixel linked list (per-pixel heads, a node pool and an atomic
+  counter; the UAVs ride in the base-pass binding set), then a full-screen resolve sorts each pixel's list
+  nearest-first and composites it over the lit HDR with an exact `(One, SrcAlpha)` blend. The gather tests the
+  opaque depth itself and keeps only the nearest `--oit-layers` fragments, so the image is order independent
+  and deterministic. Transparent materials keep transmission, spectral attenuation and volumetric absorption
+  (refraction samples the downsampled opaque colour). CLI: `--oit-layers <n>`, `--oit-pool-mb <MiB>`
 - **HDR pipeline**: luminance histogram → EV100 auto-exposure (adaptation speed, EV clamps, exposure
   compensation) → PBR Neutral tone mapping → sRGB, plus an scRGB HDR path with a Reinhard rolloff above
   SDR white for wide-gamut displays
