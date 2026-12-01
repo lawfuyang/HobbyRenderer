@@ -119,11 +119,20 @@ void ImGuiLayer::UpdateFrame()
         // Rendering options
         if (ImGui::TreeNode("Rendering"))
         {
-            static const char* kRenderingModes[] = { "Normal", "Reference Pathtracer" };
-            int currentMode = static_cast<int>(g_Renderer.m_Mode);
-            if (ImGui::Combo("Rendering Mode", &currentMode, kRenderingModes, IM_ARRAYSIZE(kRenderingModes)))
+            // A row index is not a mode value: RENDERING_MODE_PATH_TRACER is 2, and 1 is the slot its removed
+            // sibling (IBL) used, so the combo carries the enum beside the names instead of casting the index.
+            static const RenderingMode kRenderingModes[] = { RenderingMode::Normal, RenderingMode::ReferencePathTracer };
+            static const char* kRenderingModeNames[] = { "Normal", "Reference Pathtracer" };
+            int currentMode = -1;
+            for (int i = 0; i < IM_ARRAYSIZE(kRenderingModes); ++i)
             {
-                g_Renderer.m_Mode = static_cast<RenderingMode>(currentMode);
+                if (kRenderingModes[i] == g_Renderer.m_Mode)
+                    currentMode = i;
+            }
+            SDL_assert(currentMode >= 0 && "m_Mode is not one of the panel's rendering modes");
+            if (ImGui::Combo("Rendering Mode", &currentMode, kRenderingModeNames, IM_ARRAYSIZE(kRenderingModeNames)))
+            {
+                g_Renderer.m_Mode = kRenderingModes[currentMode];
                 g_Renderer.ApplyRenderingModeDefaults(g_Renderer.m_Mode);
             }
 
