@@ -219,6 +219,26 @@ struct PBRAttributes
     float3 normal;
 };
 
+// Emitted radiance of a material at a surface point, with no throughput applied. Shared by the hit
+// shading and by the emissive-triangle light sampler, so a surface found by a ray and the same surface
+// sampled as a light agree on what it emits.
+//
+// Every map is read through the residency-aware helper: a tiled texture's finest mip may not be mapped yet
+// (nothing records sampler feedback in the reference path tracer), and a plain sample would read zero - which
+// is why an emissive lamp's shade came out black while the raster path, whose base pass records feedback, drew
+// it lit.
+float3 EvalEmissive(srrhi::MaterialConstants mat, float2 uv, float lod = 0.0f)
+{
+    float3 emissive = mat.m_EmissiveFactor.xyz;
+    if ((mat.m_TextureFlags & srrhi::CommonConsts::TEXFLAG_EMISSIVE) != 0)
+    {
+        emissive *= SampleBindlessStreamedTextureLevel(mat.m_EmissiveTextureIndex, mat.m_EmissiveSamplerIndex,
+                                                      mat.m_EmissiveMinMipIndex, uv, lod,
+                                                      uint2(mat.m_MinMipDimsX, mat.m_MinMipDimsY)).xyz;
+    }
+    return emissive;
+}
+
 PBRAttributes GetPBRAttributes(FullHitAttributes attr, srrhi::MaterialConstants mat, float lod = 0.0f)
 {
     PBRAttributes pbrAttr;
@@ -236,7 +256,9 @@ PBRAttributes GetPBRAttributes(FullHitAttributes attr, srrhi::MaterialConstants 
     pbrAttr.roughness = mat.m_RoughnessMetallic.x;
     if ((mat.m_TextureFlags & srrhi::CommonConsts::TEXFLAG_ROUGHNESS_METALLIC) != 0)
     {
-        pbrAttr.roughness = SampleBindlessTextureLevel(mat.m_RoughnessMetallicTextureIndex, mat.m_RoughnessSamplerIndex, attr.m_Uv, lod).g;
+        pbrAttr.roughness = SampleBindlessStreamedTextureLevel(mat.m_RoughnessMetallicTextureIndex, mat.m_RoughnessSamplerIndex,
+                                                              mat.m_RoughnessMinMipIndex, attr.m_Uv, lod,
+                                                              uint2(mat.m_MinMipDimsX, mat.m_MinMipDimsY)).g;
     }
 
     pbrAttr.roughness = max(pbrAttr.roughness, 0.04f);
@@ -244,19 +266,19 @@ PBRAttributes GetPBRAttributes(FullHitAttributes attr, srrhi::MaterialConstants 
     pbrAttr.metallic = mat.m_RoughnessMetallic.y;
     if ((mat.m_TextureFlags & srrhi::CommonConsts::TEXFLAG_ROUGHNESS_METALLIC) != 0)
     {
-        pbrAttr.metallic = SampleBindlessTextureLevel(mat.m_RoughnessMetallicTextureIndex, mat.m_RoughnessSamplerIndex, attr.m_Uv, lod).b;
+        pbrAttr.metallic = SampleBindlessStreamedTextureLevel(mat.m_RoughnessMetallicTextureIndex, mat.m_RoughnessSamplerIndex,
+                                                             mat.m_RoughnessMinMipIndex, attr.m_Uv, lod,
+                                                             uint2(mat.m_MinMipDimsX, mat.m_MinMipDimsY)).b;
     }
 
-    pbrAttr.emissive = mat.m_EmissiveFactor.xyz;
-    if ((mat.m_TextureFlags & srrhi::CommonConsts::TEXFLAG_EMISSIVE) != 0)
-    {
-        pbrAttr.emissive *= SampleBindlessTextureLevel(mat.m_EmissiveTextureIndex, mat.m_EmissiveSamplerIndex, attr.m_Uv, lod).xyz;
-    }
+    pbrAttr.emissive = EvalEmissive(mat, attr.m_Uv, lod);
 
     // Normal (from normal map when available)
     if ((mat.m_TextureFlags & srrhi::CommonConsts::TEXFLAG_NORMAL) != 0)
     {
-        float2 normalSample = SampleBindlessTextureLevel(mat.m_NormalTextureIndex, mat.m_NormalSamplerIndex, attr.m_Uv, lod).xy;
+        float2 normalSample = SampleBindlessStreamedTextureLevel(mat.m_NormalTextureIndex, mat.m_NormalSamplerIndex,
+                                                                mat.m_NormalMinMipIndex, attr.m_Uv, lod,
+                                                                uint2(mat.m_MinMipDimsX, mat.m_MinMipDimsY)).xy;
         pbrAttr.normal = TransformNormalWithTBN(normalSample, attr.m_WorldNormal, attr.m_WorldTangent, attr.m_TangentSign);
     }
     else

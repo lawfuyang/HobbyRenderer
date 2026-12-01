@@ -360,7 +360,14 @@ public:
     // disabled with --disable-sampler-feedback. When false no sampler feedback texture
     // is created or resolved, and streaming synthesises an all-zero feedback map
     // ("finest mip required everywhere") instead of reading one back from the GPU.
-    bool IsSamplerFeedbackEnabled() const { return m_bSamplerFeedbackEnabled; }
+    //
+    // The reference path tracer never schedules the pass that writes feedback, so in that mode the map would
+    // stay empty and every tiled texture would stall at its coarsest resident mip - a lamp's emissive map
+    // reads black. Asking for the finest mip everywhere is the same fallback an unsupported device takes.
+    bool IsSamplerFeedbackEnabled() const
+    {
+        return m_bSamplerFeedbackEnabled && m_Mode != RenderingMode::ReferencePathTracer;
+    }
 
     // Initialise the FeedbackManager after scene load.
     void InitStreaming();
