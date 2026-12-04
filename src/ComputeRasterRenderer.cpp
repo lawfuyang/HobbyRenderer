@@ -1,13 +1,13 @@
 /*
 	The compute software raster (docs/visibility_buffer_implementation_plan.md, phase 7), in two passes: a kernel
-	that finds the samples the routed clusters cover and appends a stamp for each, and a replay that hands those
-	stamps back to the hardware as one-pixel points.
+	that finds the samples the routed clusters cover and keeps the nearest one per pixel in a coverage key, and a
+	full-screen replay that hands each key back to the hardware as that pixel's depth and id.
 
 	Off by default, on purpose. It is correct - routing 78 % of an animation scene's clusters still matches the mesh
 	path to one pixel in two million - but it is slower: +5.7 % GPU time at a 2 px routing threshold, +15 % at 8 px,
 	a wash on the textured scene. The waste it removes is helper lanes, and the id raster has almost none: its pixel
 	shader is a single uint store (31 M of Bistro's 8,192 M instructions), while this path adds a dispatch, a barrier
-	and a per-sample atomic append. See Config::m_bComputeRaster for the numbers.
+	and a per-sample coverage write. See Config::m_bComputeRaster for the numbers.
 */
 
 #include "Renderer.h"
@@ -17,24 +17,17 @@
 #include "Utilities.h"
 #include "shaders/srrhi/cpp/BasePass.h"
 #include "shaders/srrhi/cpp/ClusterComputeRaster.h"
-#include "shaders/srrhi/cpp/StampRaster.h"
+#include "shaders/srrhi/cpp/ComputeRasterReplay.h"
 
 extern RGTextureHandle g_RG_VisibilityBuffer;
 extern RGTextureHandle g_RG_DepthTexture;
 
-// The compute software raster's two shared transients: the stamp list the kernel appends and the indirect draw
-// arguments that replay it. The list is declared by the dispatch pass and read by the replay, so the render graph
-// puts the barrier between them.
-RGBufferHandle g_RG_ComputeRasterStamps;
-RGBufferHandle g_RG_ComputeRasterStampArgs;
+// The compute software raster's shared transient: one 64-bit coverage key per pixel, written by the dispatch and
+// read by the replay, so the render graph puts the barrier between them.
+RGBufferHandle g_RG_ComputeRasterCoverage;
 
 namespace
 {
-    // Must match kMaxStamps in ClusterComputeRaster.hlsl.
-    constexpr uint32_t kMaxStamps = 1u << 20;
-
-    // The indirect argument block: four DRAW arguments, then the kernel's counters (dropped stamps and padding).
-    constexpr uint32_t kStampArgWords = 8;
     constexpr uint32_t kVisListIndexCompute = 3;
 
     // The per-frame block the base pass writes, so the software raster decodes the same view and names its ids with
@@ -90,9 +83,9 @@ namespace
     }
 }
 
-// The dispatch: one thread group per cluster the cull routed here, each walking its cluster's triangles and
-// appending the samples it covers. The grid is the traversal's own argument slot, so nothing about the count
-// reaches the CPU.
+// The dispatch: one thread group per cluster the cull routed here, each walking its cluster's triangles and keeping
+// the nearest sample per pixel. The grid is the traversal's own argument slot, so nothing about the count reaches
+// the CPU.
 class ComputeRasterRenderer : public IRenderer
 {
 public:
@@ -104,24 +97,17 @@ public:
         renderGraph.ReadBuffer(g_RG_VisClusterJobLists[kVisListIndexCompute]);
         renderGraph.ReadBuffer(g_RG_ClusterIndirectArgs);
 
-        RGBufferDesc stamps;
-        stamps.m_NvrhiDesc.setByteSize(kMaxStamps * sizeof(uint32_t) * 4u)
-            .setStructStride(sizeof(uint32_t) * 4u)
-            .setCanHaveUAVs(true)
-            .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
-            .setKeepInitialState(true)
-            .setDebugName("ComputeRasterStamps_RG");
-        renderGraph.DeclareBuffer(stamps, g_RG_ComputeRasterStamps);
+        const uint32_t width = g_Renderer.m_RHI->m_SwapchainExtent.x;
+        const uint32_t height = g_Renderer.m_RHI->m_SwapchainExtent.y;
 
-        RGBufferDesc args;
-        args.m_NvrhiDesc.setByteSize(kStampArgWords * sizeof(uint32_t))
-            .setStructStride(sizeof(uint32_t))
-            .setIsDrawIndirectArgs(true)
+        RGBufferDesc coverage;
+        coverage.m_NvrhiDesc.setByteSize(uint64_t(width) * height * sizeof(uint64_t))
+            .setStructStride(sizeof(uint64_t))
             .setCanHaveUAVs(true)
             .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
             .setKeepInitialState(true)
-            .setDebugName("ComputeRasterStampArgs_RG");
-        renderGraph.DeclareBuffer(args, g_RG_ComputeRasterStampArgs);
+            .setDebugName("ComputeRasterCoverage_RG");
+        renderGraph.DeclareBuffer(coverage, g_RG_ComputeRasterCoverage);
         return true;
     }
 
@@ -132,20 +118,16 @@ public:
         const nvrhi::BufferHandle clusterJobs = renderGraph.GetBuffer(g_RG_VisClusterJobLists[kVisListIndexCompute],
                                                                      RGResourceAccessMode::Read);
         const nvrhi::BufferHandle indirectArgs = renderGraph.GetBuffer(g_RG_ClusterIndirectArgs, RGResourceAccessMode::Read);
-        const nvrhi::BufferHandle stamps = renderGraph.GetBuffer(g_RG_ComputeRasterStamps, RGResourceAccessMode::Write);
-        const nvrhi::BufferHandle stampArgs = renderGraph.GetBuffer(g_RG_ComputeRasterStampArgs, RGResourceAccessMode::Write);
+        const nvrhi::BufferHandle coverage = renderGraph.GetBuffer(g_RG_ComputeRasterCoverage, RGResourceAccessMode::Write);
 
-        // The draw the replay will issue: one vertex per instance, and an instance count the kernel appends to.
-        // Writing the whole block also resets last frame's counts, which is why there is no separate clear.
-        const uint32_t stampedArgs[kStampArgWords] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-        commandList->writeBuffer(stampArgs, stampedArgs, sizeof(stampedArgs), 0);
+        // Zero means "this pixel was not compute-rasterised", so no key from last frame may survive.
+        commandList->clearBufferUInt(coverage, 0);
 
         const nvrhi::BufferHandle perFrameCB = WritePerFrameConstants(commandList);
         srrhi::BasePassInputs inputs = MakeGeometryInputs(perFrameCB, clusterJobs);
 
         srrhi::ClusterComputeRasterInputs rasterInputs;
-        rasterInputs.SetStamps(stamps);
-        rasterInputs.SetStampArgs(stampArgs);
+        rasterInputs.SetCoverage(coverage);
 
         Renderer::RenderPassParams params{
             .commandList = commandList,
@@ -164,10 +146,10 @@ public:
     const char* GetName() const override { return "Compute Raster"; }
 };
 
-// The replay: every stamp becomes a one-pixel point, depth-tested and depth-writing, so the hardware decides the
-// final order against everything the mesh shader drew - and against other stamps, which it can resolve in any
-// order. The pixel shader writes the id, so the resolve cannot tell the two rasterisers apart.
-class ComputeStampRenderer : public IRenderer
+// The replay: one fragment per pixel, handing the nearest compute-rasterised sample to the hardware depth test.
+// The hardware decides the final order against everything the mesh shader drew, and the pixel shader writes the
+// id, so the resolve cannot tell the two rasterisers apart.
+class ComputeReplayRenderer : public IRenderer
 {
 public:
     bool Setup(RenderGraph& renderGraph) override
@@ -175,8 +157,7 @@ public:
         if (!g_Renderer.IsComputeRasterActive())
             return false;
 
-        renderGraph.ReadBuffer(g_RG_ComputeRasterStamps);
-        renderGraph.ReadBuffer(g_RG_ComputeRasterStampArgs);
+        renderGraph.ReadBuffer(g_RG_ComputeRasterCoverage);
         renderGraph.ReadTexture(g_RG_DepthTexture);
         renderGraph.WriteTexture(g_RG_DepthTexture);
         renderGraph.WriteTexture(g_RG_VisibilityBuffer);
@@ -185,10 +166,9 @@ public:
 
     void Render(nvrhi::CommandListHandle commandList, const RenderGraph& renderGraph) override
     {
-        PROFILE_GPU_SCOPED("Compute Stamp", commandList);
+        PROFILE_GPU_SCOPED("Compute Replay", commandList);
 
-        const nvrhi::BufferHandle stamps = renderGraph.GetBuffer(g_RG_ComputeRasterStamps, RGResourceAccessMode::Read);
-        const nvrhi::BufferHandle stampArgs = renderGraph.GetBuffer(g_RG_ComputeRasterStampArgs, RGResourceAccessMode::Read);
+        const nvrhi::BufferHandle coverage = renderGraph.GetBuffer(g_RG_ComputeRasterCoverage, RGResourceAccessMode::Read);
         const nvrhi::TextureHandle visibility = renderGraph.GetTexture(g_RG_VisibilityBuffer, RGResourceAccessMode::Write);
         const nvrhi::TextureHandle depth = renderGraph.GetTexture(g_RG_DepthTexture, RGResourceAccessMode::Write);
 
@@ -197,55 +177,39 @@ public:
         fbDesc.setDepthAttachment(depth);
         const nvrhi::FramebufferHandle framebuffer = g_Renderer.m_RHI->m_NvrhiDevice->createFramebuffer(fbDesc);
 
-        srrhi::StampRasterInputs inputs;
+        srrhi::ComputeRasterReplayInputs inputs;
         inputs.m_Constants.SetWidth(g_Renderer.m_RHI->m_SwapchainExtent.x);
         inputs.m_Constants.SetHeight(g_Renderer.m_RHI->m_SwapchainExtent.y);
-        inputs.SetStamps(stamps);
+        inputs.SetCoverage(coverage);
 
-        const nvrhi::BindingSetDesc bindingSetDesc = Renderer::CreateBindingSetDesc(inputs);
-        const nvrhi::BindingLayoutHandle layout =
-            g_Renderer.GetOrCreateBindingLayoutFromBindingSetDesc(bindingSetDesc);
-        const nvrhi::BindingSetHandle bindingSet = g_Renderer.m_RHI->m_NvrhiDevice->createBindingSet(bindingSetDesc, layout);
+        // The base pass' own depth state for opaque geometry, so a replayed pixel leaves the stencil coverage mask
+        // and the depth buffer exactly as a rasterised fragment would have.
+        nvrhi::DepthStencilState depthStencilState = CommonResources::GetInstance().DepthReadWrite;
+        depthStencilState.stencilEnable = true;
+        depthStencilState.frontFaceStencil.passOp = nvrhi::StencilOp::Replace;
+        depthStencilState.frontFaceStencil.stencilFunc = nvrhi::ComparisonFunc::Always;
+        depthStencilState.backFaceStencil = depthStencilState.frontFaceStencil;
+        depthStencilState.stencilRefValue = 1;
 
-        // The base pass' own depth state for opaque geometry, so a stamp leaves the stencil coverage mask and the
-        // depth buffer exactly as a rasterised fragment would have.
-        nvrhi::RenderState renderState;
-        renderState.rasterState = CommonResources::GetInstance().RasterCullNone;
-        renderState.blendState.targets[0] = CommonResources::GetInstance().BlendTargetOpaque;
-        renderState.depthStencilState = CommonResources::GetInstance().DepthReadWrite;
-        renderState.depthStencilState.stencilEnable = true;
-        renderState.depthStencilState.frontFaceStencil.passOp = nvrhi::StencilOp::Replace;
-        renderState.depthStencilState.frontFaceStencil.stencilFunc = nvrhi::ComparisonFunc::Always;
-        renderState.depthStencilState.backFaceStencil = renderState.depthStencilState.frontFaceStencil;
-        renderState.depthStencilState.stencilRefValue = 1;
+        nvrhi::BlendState::RenderTarget blendState = CommonResources::GetInstance().BlendTargetOpaque;
 
-        nvrhi::GraphicsPipelineDesc pipelineDesc;
-        pipelineDesc.VS = g_Renderer.GetShaderHandle(ShaderID::STAMPRASTER_VSMAIN);
-        pipelineDesc.PS = g_Renderer.GetShaderHandle(ShaderID::STAMPRASTER_PSMAIN);
-        pipelineDesc.primType = nvrhi::PrimitiveType::PointList;
-        pipelineDesc.renderState = renderState;
-        pipelineDesc.bindingLayouts = { layout };
+        Renderer::RenderPassParams params{
+            .commandList = commandList,
+            .shaderID = ShaderID::COMPUTERASTERREPLAY_PSMAIN,
+            .bindingSetDesc = Renderer::CreateBindingSetDesc(inputs),
+            .pushConstants = &inputs.m_Constants,
+            .pushConstantsSize = srrhi::ComputeRasterReplayInputs::PushConstantBytes,
+            .bIncludeBindlessResources = false,
+            .framebuffer = framebuffer,
+            .depthStencilState = &depthStencilState,
+            .blendState = &blendState
+        };
 
-        nvrhi::GraphicsState state;
-        state.framebuffer = framebuffer;
-        state.bindings = { bindingSet };
-        state.pipeline = g_Renderer.GetOrCreateGraphicsPipeline(pipelineDesc, framebuffer->getFramebufferInfo());
-        state.indirectParams = stampArgs;
-
-        const nvrhi::TextureDesc& idDesc = framebuffer->getDesc().colorAttachments[0].texture->getDesc();
-        const nvrhi::Viewport viewport(0.0f, float(idDesc.width), 0.0f, float(idDesc.height), 0.0f, 1.0f);
-        state.viewport.viewports.push_back(viewport);
-        state.viewport.scissorRects.push_back(nvrhi::Rect((int)viewport.minX, (int)viewport.maxX,
-                                                          (int)viewport.minY, (int)viewport.maxY));
-
-        commandList->setGraphicsState(state);
-        commandList->setPushConstants(&inputs.m_Constants, srrhi::StampRasterInputs::PushConstantBytes);
-        // One draw read from the argument block: the instance count is the number of stamps the kernel appended.
-        commandList->drawIndirect(0, 1);
+        g_Renderer.AddFullScreenPass(params);
     }
 
-    const char* GetName() const override { return "Compute Stamp"; }
+    const char* GetName() const override { return "Compute Replay"; }
 };
 
 REGISTER_RENDERER(ComputeRasterRenderer);
-REGISTER_RENDERER(ComputeStampRenderer);
+REGISTER_RENDERER(ComputeReplayRenderer);

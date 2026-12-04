@@ -1,8 +1,9 @@
-// The compute software rasteriser's outputs. One stamp per covered sample; the args block is the draw the stamp
-// pass consumes and the kernel writes it, so the draw count never leaves the GPU.
+// The compute software rasteriser's output: one 64-bit coverage key per pixel. The high half is the nearest
+// sample's depth as a non-negative float bit pattern, the low half the packed visibility id that sample wrote,
+// so a single atomic keeps the depth and the id that belongs to it consistent. The replay then hands every
+// covered pixel to the hardware depth test in one full-screen pass.
 [space(1)]
 srinput ClusterComputeRasterInputs
 {
-    RWStructuredBuffer<uint4> Stamps;      // u0, (x, y, asuint(ndcZ), id)
-    RWStructuredBuffer<uint>  StampArgs;   // u1, [0] vertex count, [1] instance count, [2] start vertex, [3] dropped
+    RWStructuredBuffer<uint64_t> Coverage;   // u0, indexed y * width + x
 };

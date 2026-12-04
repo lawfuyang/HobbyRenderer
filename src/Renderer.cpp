@@ -1677,10 +1677,10 @@ void Renderer::ScheduleAndRunAllRenderers()
         // opaque pass wrote before this one writes it again.
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("ClusterRevivalRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("MaskedPassRenderer"));
-        // The software raster runs on clusters the cull set aside for it, and its stamp replay depth-tests
+        // The software raster runs on clusters the cull set aside for it, and its replay depth-tests
         // against everything both base-pass buckets wrote, so it belongs after them and before the resolve.
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("ComputeRasterRenderer"));
-        m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("ComputeStampRenderer"));
+        m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("ComputeReplayRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("VisibilityResolveRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("HZBGeneratorPhase2"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("TLASRenderer"));
@@ -1717,7 +1717,7 @@ void Renderer::ScheduleDebugView()
     schedule("MaskedPassRenderer");
     // The debug views read the same surfaces, so the software raster's clusters have to land in them too.
     schedule("ComputeRasterRenderer");
-    schedule("ComputeStampRenderer");
+    schedule("ComputeReplayRenderer");
     // The visibility path's albedo comes out of the resolve rather than the raster, so a view that reads the
     // G-buffer has to run it; it gates itself on the same switch the raster does.
     schedule("VisibilityResolveRenderer");

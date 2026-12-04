@@ -1,0 +1,17 @@
+// The replay's inputs: the per-pixel coverage keys the compute software raster wrote, and the target width that
+// turns a pixel coordinate back into an index (SPD.sr's push-constant arrangement).
+cbuffer ComputeRasterReplayConstants
+{
+    uint m_Width;
+    uint m_Height;
+    uint m_Pad0;
+    uint m_Pad1;
+};
+
+srinput ComputeRasterReplayInputs
+{
+    [push_constant]
+    ComputeRasterReplayConstants m_Constants;
+
+    StructuredBuffer<uint64_t> Coverage;   // t0, indexed y * width + x
+};

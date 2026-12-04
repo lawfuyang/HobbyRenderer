@@ -7,12 +7,14 @@
 	The cluster cull routes a cluster here when its projected half-extent is at most
 	--compute-raster-pixels, because that is the size at which the hardware rasteriser spends most of its work on
 	helper lanes: a triangle covering one or two pixels still occupies a 2x2 quad of pixel-shader invocations and
-	still costs the fixed-function setup. This pass covers those triangles itself, one sample per pixel centre,
-	and appends a stamp for each covered sample.
+	still costs the fixed-function setup. This pass covers those triangles itself, one sample per pixel centre, and
+	keeps the nearest sample per pixel in a 64-bit coverage key.
 
-	The stamps are replayed by StampRaster.hlsl as one-pixel points through the hardware depth test. That split is
-	what keeps depth and stencil authoritative without a depth-format change: D24S8 cannot be a UAV, so a compute
-	pass cannot write it, and the depth buffer also carries the base pass' stencil coverage mask.
+	ComputeRasterReplay.hlsl hands each key back to the hardware as that pixel's depth and id, so the depth test,
+	the depth write and the stencil replace stay the rasteriser's own. That split is what keeps depth and stencil
+	authoritative: D24S8 cannot be a UAV, so a compute pass cannot write it, and the depth buffer also carries the
+	base pass' stencil coverage mask. A full-screen replay also resolves two routed triangles that name the same
+	pixel - the depth test picks the nearer one, and the atomic above already kept the id that belongs to it.
 
 	The vertex decode is ClusterVis.hlsl's, verbatim - same record, same quantised expansion, same two matrix
 	multiplications - so a routed triangle lands on the same samples with the same depth the mesh path would have
@@ -23,15 +25,13 @@
 	threshold) leaves the image one pixel short of identical but costs +15 % GPU time (+5.7 % at 2 px, a wash on
 	Bistro). The pass exists to remove helper-lane waste, and the shader it replaces writes a single uint - 31 M of
 	Bistro's 8,192 M instructions - so there is nearly nothing to save while the dispatch, the barrier and the
-	per-sample append are all new cost. It pays only once the raster would shade materials, which here it does not.
+	per-sample coverage write are all new cost. It pays only once the raster would shade materials, which here it
+	does not.
 */
 
-static const RWStructuredBuffer<uint4> g_Stamps = srrhi::ClusterComputeRasterInputs::GetStamps();
-static const RWStructuredBuffer<uint> g_StampArgs = srrhi::ClusterComputeRasterInputs::GetStampArgs();
+static const RWStructuredBuffer<uint64_t> g_Coverage = srrhi::ClusterComputeRasterInputs::GetCoverage();
 
-// One thread group per routed cluster; the group walks the cluster's triangles. Must match the stamp buffer's
-// element count on the host (ClusterComputeRasterRenderer::kMaxStamps).
-static const uint kMaxStamps = 1u << 20;
+// One thread group per routed cluster; the group walks the cluster's triangles.
 static const uint kThreadsPerCluster = 64u;
 
 // Twice the signed area of the triangle (a, b, c) in pixel space.
@@ -111,12 +111,11 @@ void CSMain(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
                 // interpolate at the pixel centre.
                 const float z = w0 * depth[0] + w1 * depth[1] + w2 * depth[2];
 
-                uint slot;
-                InterlockedAdd(g_StampArgs[1], 1u, slot);
-                if (slot < kMaxStamps)
-                    g_Stamps[slot] = uint4(uint(x), uint(y), asuint(z), id);
-                else
-                    InterlockedAdd(g_StampArgs[3], 1u);
+                // Nearest sample wins the pixel. Depth is reversed-Z, i.e. a non-negative float whose uint bit
+                // pattern orders the same way, so one 64-bit max over (depth, id) leaves the pixel holding
+                // the id that belongs to the depth it keeps.
+                const uint64_t key = (uint64_t(asuint(z)) << 32) | uint64_t(id);
+                InterlockedMax(g_Coverage[uint(y) * g_PerFrame.m_Width + uint(x)], key);
             }
         }
     }
