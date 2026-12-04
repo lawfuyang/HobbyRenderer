@@ -227,6 +227,9 @@ These are tool/driver bugs, not renderer bugs; all were reproduced with a clean 
 | `WinPixGpuCapturer.dll error: Invalid/Uninitialized descriptor used in command list event` ×2730 on streamed scenes | the capturer does not track sampler-feedback-map descriptors created by `CreateSamplerFeedbackUnorderedAccessView` inside a bindless heap. Harmless; 0 for scenes without streaming |
 | `Global ID` empty for many rows | PIX only numbers some events. Use name/`Parent`/`--marker` instead of assuming every row has an id |
 | Names contain a trailing `\0` when read with `Import-Csv` | PIX writes fixed-width strings. `-replace "`0",''` before comparing |
+| `open-capture` fails: `E_PIX_INVALID_FILE` on a capture that was just written | the capture was taken with `--rhidebug` (the D3D12 debug layer) active. The layer and the GPU capturer do not compose: take the capture without `--rhidebug` (1.0 GB vs a 0.6 GB truncated file on Bistro frame 30) and validate in a separate run |
+| `--rhidebug-gpu` aborts the process with exception `0x87A` (KERNELBASE, no layer message), before the first captured frame | GPU-assisted validation on this machine, not the renderer: reproduced on BoxTextured at `--screenshot-frame 5` with no compute raster. Use `--rhidebug` alone; `D3D12GetDebugInterface` GPU-AV is the flaky half |
+| `save-resource --marker=<name>` fails when the marker name contains a space (`Unknown option 'marker=Compute Replay'`, then `PIXTOOL99999` through `cmd` quoting) | select by a single-word marker (`SHARCRenderer`), or use the event list plus `--global-id` |
 
 ---
 
