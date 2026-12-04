@@ -554,6 +554,61 @@ Ordered so each step compiles and is testable.
 
 ---
 
+## 10. Re-check: does SM 6.10 / Agility 1.621.0 unblock this? (2026-12-04)
+
+Short answer: **no.** SM 6.10 is retail in 1.621, but only its *shader* half. The host-side DXR 1.2
+surface this document proposes to implement is still preview-only.
+
+Evidence, from `external/AgilitySDK/build/native/include` (1.621.0) with `Select-String -SimpleMatch`
+over the **whole** include tree (not just `d3d12.h`):
+
+| Symbol | Occurrences in 1.621.0 |
+|---|---|
+| `ID3D12DeviceRaytracing2`, `ID3D12CommandListRaytracing2` | 0 |
+| `D3D12_RTAS_OPERATION_INPUTS`, `..._OPERATION_TYPE_PARTITIONED_TLAS`, `..._PARTITIONED_TLAS_INPUTS_DESC` | 0 |
+| `D3D12_FEATURE_D3D12_OPTIONS_RAYTRACING2` | 0 |
+| `D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY`, `D3D12_VERTEX_FORMAT_COMPRESSED1` | 0 |
+| `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS` | 0 |
+| `D3D_SHADER_MODEL_6_10` | present (`= 0x6a`, `D3D_HIGHEST_SHADER_MODEL`) |
+| `D3D12_LINEAR_ALGEBRA_*` (the other SM 6.10 half) | present |
+
+Two consequences worth pinning:
+
+1. **`TriangleObjectPositions()` is now compilable but not legal on retail.** The intrinsic and
+   `RayQuery::CommittedTriangleObjectPositions()` are SM 6.10 (DXC 1.10.2611 accepts them — verified),
+   yet the `ALLOW_DATA_ACCESS` BLAS flag that the spec requires on the BLAS is *not in the retail
+   header*, so a retail build can never act on the intrinsic's results. This retroactively confirms the
+   decision to skip it for the path tracer.
+2. **nvrhi would refuse to build the cluster path even if the types were there.** `include/nvrhi/d3d12.h`
+   hard-`#error`s unless `D3D12_PREVIEW_SDK_VERSION == 722`; 1.621 defines
+   `D3D12_PREVIEW_SDK_VERSION 723` (used only for `CheckFeatureSupport1`). The guard is exact, not
+   "722 or later", per its own comment about NVIDIA driver 621.01.
+
+So Phase A step 1 is unchanged and is still the gate: the implementation in Phases B and C cannot be
+compiled, let alone unit-tested, against a retail SDK. `NVRHI_BUILD_TESTS` (nvrhi's own
+`tests/d3d12/{device,core,pipeline}-tests.cpp` harness) is also `OFF` by default and nothing in this
+repo enables it, so "with unit tests" starts with turning that on inside the preview configuration.
+
+Facts in this document that have since drifted (harmless, but do not quote them as current):
+
+| Document says | Actual |
+|---|---|
+| submodule HEAD `403825e` | `f997dc1` |
+| `AGILITY_SDK_VERSION` is 1.620.1 at `CMakeLists.txt:142-150` | 1.621.0 at `CMakeLists.txt:152-154` |
+| "`NVRHI_D3D12_WITH_DXRCLUSTER` and `NVRHI_WITH_NVAPI` are off (`CMakeLists.txt:171-176`)" | still unset in this repo; both default `OFF` in `external/nvrhi/CMakeLists.txt` (`:57`) |
+
+The tradeoff Phase A implies, spelled out because it is a product decision rather than a code change:
+a preview Agility package is not a shippable redistributable, it needs Developer Mode plus the
+experimental-feature opt-in at device creation, it pins the redist to one preview (`722`) and a driver,
+and it would replace the retail 1.621 / SM 6.10 configuration this repository just moved to.
+
+**Decision (2026-12-04): stay on retail 1.621 and defer.** Nothing in Phases A-C is implemented; there
+is no preview build configuration in this repo. Revisit when clustered geometry ships in release form
+(the 1.621 release notes say 2027) or when a caller genuinely needs PTLAS before then, in which case the
+first step is Phase A's preview configuration, not a code change to nvrhi.
+
+---
+
 ## Appendix A — sample API → nvrhi mapping
 
 | Sample call (PTLAS) | nvrhi equivalent needed |
