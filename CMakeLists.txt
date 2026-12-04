@@ -67,7 +67,16 @@ function(download_library LIB_NAME LIB_VERSION DOWNLOAD_URL LIB_PATTERN)
         if(NOT EXTRACT_RESULT EQUAL 0)
             message(FATAL_ERROR "Failed to extract ${LIB_NAME} zip file")
         endif()
-        
+
+        # Extraction restores the timestamps stored in the archive, which are older than the objects built
+        # from the previous version. MSBuild's dependency tracking is mtime based, so it would consider
+        # those objects up to date and keep compiling against the old headers (e.g. an updated Agility SDK
+        # still exporting the previous D3D12_SDK_VERSION).
+        file(GLOB_RECURSE LIB_EXTRACTED FILES LIST_DIRECTORIES false "${LIB_INSTALL_DIR}/*")
+        if(LIB_EXTRACTED)
+            file(TOUCH "${LIB_EXTRACTED}")
+        endif()
+
         # Delete the zip file
         file(REMOVE "${LIB_ZIP}")
         
@@ -140,7 +149,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Agility SDK
 # ---------------------------------------------------------------------------
-set(AGILITY_SDK_VERSION "1.620.1")
+set(AGILITY_SDK_VERSION "1.621.0")
 set(AGILITY_SDK_URL "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/${AGILITY_SDK_VERSION}")
 download_library("AgilitySDK" "${AGILITY_SDK_VERSION}" "${AGILITY_SDK_URL}" "AgilitySDK-*")
 set(AGILITY_SDK_INSTALL_DIR "${CMAKE_SOURCE_DIR}/external/AgilitySDK")
