@@ -162,17 +162,11 @@ set(CGLTF_SRC_DIR "${CGLTF_INSTALL_DIR}/${CGLTF_SUBDIR}")
 # ----------------------------------------------------------------------------
 # DirectX Shader Compiler (DXC) - downloaded into external/dxc
 # ----------------------------------------------------------------------------
-set(DXC_VERSION "v1.9.2609")
-set(DXC_URL "https://github.com/microsoft/DirectXShaderCompiler/releases/download/${DXC_VERSION}/dxc_2026_09_29.zip")
+set(DXC_VERSION "v1.10.2611")
+set(DXC_URL "https://github.com/microsoft/DirectXShaderCompiler/releases/download/${DXC_VERSION}/dxc_2026_11_26.zip")
 download_library("dxc" "${DXC_VERSION}" "${DXC_URL}" "dxc_*")
 set(DXC_INSTALL_DIR "${CMAKE_SOURCE_DIR}/external/dxc")
 set(DXC_EXE "${DXC_INSTALL_DIR}/bin/x64/dxc.exe")
-set(NVRHI_WITH_VULKAN OFF CACHE BOOL "" FORCE)
-set(NVRHI_WITH_DX11 OFF CACHE BOOL "" FORCE)
-set(NVRHI_WITH_DX12 ON CACHE BOOL "" FORCE)
-# Opacity micromaps (DXR 1.2). The device must also report D3D12_RAYTRACING_TIER_1_2 at runtime;
-# Renderer::Initialize logs that, and everything OMM related is gated on it.
-set(NVRHI_D3D12_WITH_DXR12_OPACITY_MICROMAP ON CACHE BOOL "" FORCE)
 
 # ---------------------------------------------------------------------------
 # MathLib (ML)
@@ -210,6 +204,15 @@ set(FSR_SDK_SUBDIR "FidelityFX-SDK-${FSR_SDK_VERSION}")
 set(FSR_SDK_SRC_DIR "${FSR_SDK_INSTALL_DIR}/${FSR_SDK_SUBDIR}")
 SET(FSR_SDK_FIDELITY_FX_DIR "${FSR_SDK_SRC_DIR}/Kits/FidelityFX")
 SET(FSR_SDK_BIN_DIR "${FSR_SDK_FIDELITY_FX_DIR}/signedbin")
+if(WIN32)
+    file(GLOB FSR_DLL_FILES "${FSR_SDK_BIN_DIR}/*.dll")
+    foreach(FSR_DLL ${FSR_DLL_FILES})
+        get_filename_component(FSR_DLL_FILENAME ${FSR_DLL} NAME)
+        stage_dll("${FSR_DLL}" "${CMAKE_SOURCE_DIR}/bin/${FSR_DLL_FILENAME}")
+    endforeach()
+
+    file(CREATE_LINK "${FSR_SDK_FIDELITY_FX_DIR}" "${CMAKE_SOURCE_DIR}/src/FidelityFX" SYMBOLIC)
+endif()
 
 # ----------------------------------------------------------------------------
 # RTXTS-TTM (RTX Texture Streaming - Tiled Texture Manager Library)
@@ -222,16 +225,10 @@ set(RTXTSTTM_SUBDIR "RTXTS-TTM-${RTXTSTTM_VERSION}")
 set(RTXTSTTM_SRC_DIR "${RTXTSTTM_INSTALL_DIR}/${RTXTSTTM_SUBDIR}")
 set(RTXTSTTM_INCLUDE_DIR "${RTXTSTTM_SRC_DIR}/include")
 
-# Create symbolic links for DLL files in FSR_SDK_BIN_DIR to bin directory
-if(WIN32)
-    file(GLOB FSR_DLL_FILES "${FSR_SDK_BIN_DIR}/*.dll")
-    foreach(FSR_DLL ${FSR_DLL_FILES})
-        get_filename_component(FSR_DLL_FILENAME ${FSR_DLL} NAME)
-        stage_dll("${FSR_DLL}" "${CMAKE_SOURCE_DIR}/bin/${FSR_DLL_FILENAME}")
-    endforeach()
-
-    file(CREATE_LINK "${FSR_SDK_FIDELITY_FX_DIR}" "${CMAKE_SOURCE_DIR}/src/FidelityFX" SYMBOLIC)
-endif()
+set(NVRHI_WITH_VULKAN OFF CACHE BOOL "" FORCE)
+set(NVRHI_WITH_DX11 OFF CACHE BOOL "" FORCE)
+set(NVRHI_WITH_DX12 ON CACHE BOOL "" FORCE)
+set(NVRHI_D3D12_WITH_DXR12_OPACITY_MICROMAP ON CACHE BOOL "" FORCE)
 
 set(SRRHI_BUILD_VALIDATION_TARGETS OFF)
 add_subdirectory(external/srrhi)
