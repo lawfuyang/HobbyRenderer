@@ -240,21 +240,21 @@ float3 ClampIndirectRadiance(float3 radiance, float cap)
 }
 
 // ─── Resampled Emissive Direct Lighting ──────────────────────────────────────
-// One 8x8 dispatch tile pools the emissive candidates its 64 pixels draw (kCandidatesPerThread each) and every
-// pixel then resamples over the whole pool instead of over the single light a lone strategy would have picked:
-// kPoolSize candidates per pixel for the price of kCandidatesPerThread draws and one shadow ray.
+// One 16x16 dispatch tile pools the emissive candidates its 256 pixels draw (kCandidatesPerThread each) and
+// every pixel then resamples over the whole pool instead of over the single light a lone strategy would have
+// picked: kPoolSize candidates per pixel for the price of kCandidatesPerThread draws and one shadow ray.
 //
 // This is the spatial half of ReSTIR, and it is exact: the candidates of every pixel are drawn from the same
 // selection distribution - the alias table does not depend on the shading point - so resampling over another
 // pixel's candidates is still resampling from that distribution, and a pixel's estimate stays unbiased whatever
 // pool it draws on. What the pool adds is resolution on which emitter and which point on it, which is exactly
-// where the variance was: 76 248 candidates per bounce against 128 that one tile can look at.
+// where the variance was: 76 248 candidates per bounce against 512 that one tile can look at.
 //
 // The temporal half is not duplicated here. The accumulation buffer already averages every frame's estimate of
 // a pixel, which is what reusing a reservoir from the previous frame would add, without making consecutive
 // frames correlated.
 static const uint kCandidatesPerThread = 2;
-static const uint kPoolTileSize        = 8;
+static const uint kPoolTileSize        = 16;
 static const uint kPoolSize            = kCandidatesPerThread * kPoolTileSize * kPoolTileSize;
 static const uint kPoolTileThreads     = kPoolTileSize * kPoolTileSize;
 
@@ -347,7 +347,7 @@ float3 ResampleEmissiveDirect(float3 surfacePos, float3 N, float3 V, PBRAttribut
 }
 
 // ─── Compute Shader Entry Point ───────────────────────────────────────────────
-[numthreads(8, 8, 1)]
+[numthreads(16, 16, 1)]
 void PathTracer_CSMain(uint3 dispatchThreadID : SV_DispatchThreadID,
                        uint2 groupThreadID : SV_GroupThreadID)
 {

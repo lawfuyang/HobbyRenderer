@@ -125,8 +125,8 @@ public:
             .shaderID = ShaderID::PATHTRACER_PATHTRACER_CSMAIN_PATH_TRACER_MODE_1,
             .bindingSetDesc = bset,
             .dispatchParams = {
-                .x = DivideAndRoundUp(hdrDesc.width, 8),
-                .y = DivideAndRoundUp(hdrDesc.height, 8),
+                .x = DivideAndRoundUp(hdrDesc.width, 16),
+                .y = DivideAndRoundUp(hdrDesc.height, 16),
                 .z = 1
             }
         };
