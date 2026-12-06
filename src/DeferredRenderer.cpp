@@ -12,6 +12,8 @@ extern RGTextureHandle g_RG_GBufferMotionVectors;
 extern RGTextureHandle g_RG_HDRColor;
 extern RGTextureHandle g_RG_RTXDIDIComposited;   // CompositingPass output — final DI + emissive composite
 extern RGTextureHandle g_RG_SHARCIndirect;       // SHARCQuery output — screen-space indirect radiance
+extern RGTextureHandle g_RG_RTAOOutput;          // RTAO denoised AO, read by the indirect paths
+extern RGTextureHandle g_RG_RTAODebug;           // RTAO panel sub-view, read by DEBUG_MODE_RTAO
 
 
 
@@ -37,6 +39,13 @@ public:
         if (g_Renderer.m_IndirectLightingTechnique == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC &&
             g_Renderer.IsSHARCUsed())
             renderGraph.ReadTexture(g_RG_SHARCIndirect);
+
+        if (g_Renderer.IsRTAOUsed())
+            renderGraph.ReadTexture(g_RG_RTAOOutput);
+
+        if (Config::Get().m_DebugMode == static_cast<int>(srrhi::CommonConsts::DEBUG_MODE_RTAO) &&
+            g_RG_RTAODebug.IsValid())
+            renderGraph.ReadTexture(g_RG_RTAODebug);
 
         return true;
     }
@@ -75,6 +84,7 @@ public:
         dcb.SetUseReSTIRDI(g_Renderer.IsReSTIRDIUsed() ? 1u : 0u);
         dcb.SetUseReSTIRDIDenoised(0u); // compositing is done by CompositingPass
         dcb.SetIndirectLightingMode(g_Renderer.m_IndirectLightingTechnique);
+        dcb.SetUseRTAO(g_Renderer.IsRTAOUsed() ? 1u : 0u);
         commandList->writeBuffer(deferredCB, &dcb, sizeof(dcb), 0);
 
         // t8: RTXDI composited output (DI + emissive, already remodulated by CompositingPass)
@@ -87,6 +97,16 @@ public:
             (g_Renderer.m_IndirectLightingTechnique == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC &&
              g_Renderer.IsSHARCUsed())
             ? renderGraph.GetTexture(g_RG_SHARCIndirect, RGResourceAccessMode::Read)
+            : CommonResources::GetInstance().DefaultTextureBlack;
+
+        nvrhi::TextureHandle rtao = g_Renderer.IsRTAOUsed()
+            ? renderGraph.GetTexture(g_RG_RTAOOutput, RGResourceAccessMode::Read)
+            : CommonResources::GetInstance().DefaultTextureWhite;
+
+        nvrhi::TextureHandle rtaoDebug =
+            (Config::Get().m_DebugMode == static_cast<int>(srrhi::CommonConsts::DEBUG_MODE_RTAO) &&
+             g_RG_RTAODebug.IsValid())
+            ? renderGraph.GetTexture(g_RG_RTAODebug, RGResourceAccessMode::Read)
             : CommonResources::GetInstance().DefaultTextureBlack;
 
         srrhi::DeferredLightingInputs dlInputs;
@@ -106,6 +126,8 @@ public:
         dlInputs.SetIndices(g_Renderer.m_Scene.m_IndexBuffer);
         dlInputs.SetRTXDIDIComposited(rtxdiComposited);
         dlInputs.SetSHARCIndirect(sharcIndirect);
+        dlInputs.SetRTAODenoisedAO(rtao);
+        dlInputs.SetRTAODebug(rtaoDebug);
 
         nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(dlInputs);
 

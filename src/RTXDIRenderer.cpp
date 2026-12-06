@@ -30,6 +30,7 @@ extern RGTextureHandle g_RG_GBufferGeoNormals;
 extern RGTextureHandle g_RG_GBufferORM;
 extern RGTextureHandle g_RG_GBufferMotionVectors;
 extern RGTextureHandle g_RG_GBufferEmissive;
+extern RGTextureHandle g_RG_RTAOOutput;
 extern RGBufferHandle g_RG_SHARCHashEntries;
 extern RGBufferHandle g_RG_SHARCResolved;
 extern RGBufferHandle g_RG_SHARCAccumulation;
@@ -1399,6 +1400,8 @@ public:
         renderGraph.ReadTexture(g_RG_GBufferORM);
         renderGraph.ReadTexture(g_RG_GBufferMotionVectors);
         renderGraph.ReadTexture(g_RG_GBufferEmissive);
+        if (g_Renderer.IsRTAOUsed())
+            renderGraph.ReadTexture(g_RG_RTAOOutput);
         // ------------------------------------------------------------------
         // FullSample per-frame resources
         // ------------------------------------------------------------------
@@ -2053,6 +2056,11 @@ public:
             ? renderGraph.GetTexture(m_RG_GIDebugEmission, RGResourceAccessMode::Write)
             : cr.DummyUAVTexture;
         resamplingInputs.SetGIDebugEmission(giDebugEmissionTex, 0);
+
+        nvrhi::TextureHandle rtaoTexture = g_Renderer.IsRTAOUsed()
+            ? renderGraph.GetTexture(g_RG_RTAOOutput, RGResourceAccessMode::Read)
+            : CommonResources::GetInstance().DefaultTextureWhite;
+        resamplingInputs.SetRTAO(rtaoTexture);
 
         // ---- SHARC cache buffers for combined mode ----
         // In combined mode (RESTIR_GI_SHARC), the SHARC Resolve pass has already

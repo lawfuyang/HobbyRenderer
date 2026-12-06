@@ -15,6 +15,7 @@ cbuffer DeferredLightingConstants
     uint m_UseReSTIRDI;
     uint m_UseReSTIRDIDenoised;
     uint m_IndirectLightingMode;  // 0 = None, 1 = ReSTIR GI, 2 = SHARC, 3 = ReSTIR GI + SHARC
+    uint m_UseRTAO;               // 0 = AO texture is the white fallback
 };
 
 srinput DeferredLightingInputs
@@ -36,4 +37,6 @@ srinput DeferredLightingInputs
     StructuredBuffer<MeshData> MeshData;                  // t12
     StructuredBuffer<uint> Indices;                       // t13
     Texture2D<float4> SHARCIndirect;                      // t14
+    Texture2D<float>  RTAODenoisedAO;                     // t15
+    Texture2D<float4> RTAODebug;                         // t16
 };

@@ -162,6 +162,17 @@ void PrintHelp()
     SDL_Log("  --debug <n>                      Base pass debug view (0 none, 1 instances, 2 world normals, 3 albedo, 11-13 cluster views)");
     SDL_Log("  --no-rt-shadows                  Disable ray-traced sun shadows (isolates the draw path in an A/B)");
     SDL_Log("  --no-restir-di                   Disable ReSTIR DI, so the sun shadow is one hard ray per pixel");
+    SDL_Log("  --rtao                           Enable ray-traced ambient occlusion (off by default)");
+    SDL_Log("  --no-rtao                        Disable ray-traced ambient occlusion");
+    SDL_Log("  --rtao-res <1|2|4>               RTAO resolution divisor: full, half or quarter (default 1)");
+    SDL_Log("  --rtao-spp <n>                   Rays per AO pixel, 1..4 (default 1)");
+    SDL_Log("  --rtao-ray-length <f>            Longest AO ray in world units (default 10)");
+    SDL_Log("  --rtao-denoise <0|1>             Temporal reprojection and spatial filters (default 1)");
+    SDL_Log("  --rtao-checkerboard <0|1>        Trace every other pixel and reconstruct the rest (default 0)");
+    SDL_Log("  --rtao-quality <0|1>             Alpha-aware traversal: masked/blended geometry does not occlude (default 0)");
+    SDL_Log("  --rtao-max-tspp <n>              Effective-sample cap of the temporal history (default 33)");
+    SDL_Log("  --rtao-spatial-iterations <n>    A-trous filter iterations, 0..5 (default 3)");
+    SDL_Log("  --rtao-debug <n>                 RTAO debug view 0..9 (implies --rtao)");
     SDL_Log("  --no-auto-exposure               Fixed exposure (no adaptation history in an exactness A/B)");
     SDL_Log("  --cluster-freeze-culling         Freeze the camera used for cluster culling (A/B determinism)");
     SDL_Log("  --stream-budget <MiB>            VRAM budget for texture + cluster streaming (0 = the OS budget)");
@@ -193,6 +204,20 @@ void PrintHelp()
 }
 
 } // namespace
+
+void Config::SetRTAODebugView(int view)
+{
+    m_RTAODebugView = std::max(0, std::min(view, 9));
+    if (m_RTAODebugView != 0)
+    {
+        m_bEnableRTAO = true;
+        m_DebugMode = srrhi::CommonConsts::DEBUG_MODE_RTAO;
+    }
+    else if (m_DebugMode == srrhi::CommonConsts::DEBUG_MODE_RTAO)
+    {
+        m_DebugMode = srrhi::CommonConsts::DEBUG_MODE_NONE;
+    }
+}
 
 void Config::ParseCommandLine(int argc, char* argv[])
 {
@@ -292,6 +317,76 @@ void Config::ParseCommandLine(int argc, char* argv[])
         else if (args.Is("--no-restir-di"))
         {
             SetFlag(cfg.m_bNoReSTIRDI, true, "ReSTIR DI disabled: sun shadow from the deferred pass' own ray");
+        }
+        else if (args.Is("--rtao"))
+        {
+            SetFlag(cfg.m_bEnableRTAO, true, "Ray-traced ambient occlusion enabled");
+        }
+        else if (args.Is("--no-rtao"))
+        {
+            SetFlag(cfg.m_bEnableRTAO, false, "Ray-traced ambient occlusion disabled");
+            cfg.SetRTAODebugView(0);
+        }
+        else if (args.Is("--rtao-res"))
+        {
+            int scale = 1;
+            if (!ReadInt(args, scale, "RTAO resolution scale"))
+                continue;
+
+            if (scale != 1 && scale != 2 && scale != 4)
+            {
+                SDL_Log("[Config] --rtao-res accepts 1, 2 or 4; keeping %d", cfg.m_RTAOResScale);
+            }
+            else
+            {
+                cfg.m_RTAOResScale = scale;
+            }
+        }
+        else if (args.Is("--rtao-spp"))
+        {
+            int spp = 1;
+            if (ReadInt(args, spp, "RTAO rays per pixel"))
+                cfg.m_RTAOSpp = std::max(1, std::min(spp, 4));
+        }
+        else if (args.Is("--rtao-ray-length"))
+        {
+            ReadFloat(args, cfg.m_RTAORayLength, "RTAO ray length (world units)");
+        }
+        else if (args.Is("--rtao-denoise"))
+        {
+            ReadBool(args, cfg.m_bRTAODenoise, "RTAO denoising");
+        }
+        else if (args.Is("--rtao-checkerboard"))
+        {
+            ReadBool(args, cfg.m_bRTAOCheckerboard, "RTAO checkerboard tracing");
+        }
+        else if (args.Is("--rtao-quality"))
+        {
+            ReadBool(args, cfg.m_bRTAOQuality, "RTAO alpha-aware traversal");
+        }
+        else if (args.Is("--rtao-max-tspp"))
+        {
+            int tspp = 1;
+            if (ReadInt(args, tspp, "RTAO maximum effective sample count"))
+                cfg.m_RTAOMaxTspp = std::max(1, tspp);
+        }
+        else if (args.Is("--rtao-spatial-iterations"))
+        {
+            int iterations = 0;
+            if (ReadInt(args, iterations, "RTAO spatial filter iterations"))
+                cfg.m_RTAOSpatialIterations = std::max(0, std::min(iterations, 5));
+        }
+        else if (args.Is("--rtao-debug"))
+        {
+            int view = 0;
+            if (ReadInt(args, view, "RTAO debug view"))
+            {
+                cfg.SetRTAODebugView(view);
+                if (cfg.m_RTAODebugView != 0)
+                {
+                    SDL_Log("[Config] RTAO debug view implies ray-traced ambient occlusion");
+                }
+            }
         }
         else if (args.Is("--target-fps"))
         {

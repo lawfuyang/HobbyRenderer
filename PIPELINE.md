@@ -107,6 +107,7 @@ dependencies (the render graph resolves the rest):
 |---|---|
 | `ClearRenderer` | Clears depth/G-buffers/color targets |
 | `TLASRenderer` | Builds/updates the top-level acceleration structure |
+| `RTAORenderer` | Ray-traced ambient occlusion (ray query + temporal/spatial denoiser), multiplied into the indirect diffuse. Off by default: the visible change is marginal against its cost, so `--rtao` is an inspection opt-in |
 | `OpaqueRenderer` | Base pass: GPU culling + mesh/meshlet raster → G-Buffer |
 | `MaskedPassRenderer` | Alpha-tested geometry (2nd culling phase) |
 | `VisibilityResolveRenderer` | Decodes the cluster ids the two base-pass buckets wrote (`R32_UINT`, one id per pixel) and writes all six G-buffer targets from them; the only producer of the deferred pass' inputs |

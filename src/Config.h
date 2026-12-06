@@ -118,6 +118,41 @@ struct Config
     // instead of the RTXDI chain, which is the path an OMM A/B compares on both sides.
     bool m_bNoReSTIRDI = false;
 
+    // Ray-traced ambient occlusion: a scalar ambient coefficient traced by inline ray queries and multiplied
+    // into the indirect diffuse. Off by default: the term it scales is a small part of the lit frame, so the
+    // visible change is marginal against a full-resolution cast of ~3 ms, and --rtao is left as an opt-in for
+    // inspecting the AO buffers (Debug Mode 14 / the RTAO panel).
+    bool m_bEnableRTAO = false;
+    // AO resolution divisor: 1 = full res, 2 = half, 4 = quarter. A coarser buffer trades contact-detail
+    // sharpness for tracing cost, which the upsample hides most of.
+    int m_RTAOResScale = 1;
+    // Rays per AO pixel per frame; the denoiser exists to make 1 sufficient.
+    int m_RTAOSpp = 1;
+    // Longest AO ray in world units. Past this distance a miss counts as unoccluded.
+    float m_RTAORayLength = 10.0f;
+    // Run the temporal reprojection and spatial filters; off shows the raw 1 spp estimate for a noise A/B.
+    bool m_bRTAODenoise = true;
+    // Trace every other pixel and reconstruct the rest from the neighbours, halving ray cost.
+    bool m_bRTAOCheckerboard = false;
+    // Alpha-aware traversal: do not count alpha-masked or blended geometry as an occluder.
+    bool m_bRTAOQuality = false;
+    // Effective-sample cap the temporal history saturates at; higher is steadier but slower to react.
+    int m_RTAOMaxTspp = 33;
+    // A-trous spatial filter iterations (0 = temporal blend only). More iterations widen the filter support.
+    int m_RTAOSpatialIterations = 3;
+    // RTAO sub-view: 0 off, 1..9 selects the buffer shown when the global Debug Mode is RTAO.
+    int m_RTAODebugView = 0;
+
+    // A sub-view implies the pass and the global debug view, and disabling the pass ends its own view, so the
+    // command line and the panel cannot disagree about what is shown.
+    void SetRTAODebugView(int view);
+    void SetRTAOEnabled(bool bEnabled)
+    {
+        m_bEnableRTAO = bEnabled;
+        if (!bEnabled)
+            SetRTAODebugView(0);
+    }
+
     // Auto exposure off: the adaptation history makes two runs of the SAME configuration differ by ~0.6/255 on
     // mean, which is larger than the shadow difference an exactness A/B is looking for.
     bool m_bNoAutoExposure = false;

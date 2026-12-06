@@ -15,6 +15,15 @@ float Luminance(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 float calcLuminance(float3 c) { return Luminance(c); }
 
+// The ambient-occlusion attachment is resolved at the render resolution, and its stand-in while the pass is off
+// is a 1x1 white texture: sampling by a UV derived from the pass extent returns that single texel for every
+// pixel, and is a 1:1 fetch of the AO buffer while the pass is on.
+float SampleAmbientOcclusion(Texture2D<float> aoTexture, uint2 pixel, float2 textureSize)
+{
+    const SamplerState aoSampler = SamplerDescriptorHeap[srrhi::CommonConsts::SAMPLER_LINEAR_CLAMP_INDEX];
+    return aoTexture.SampleLevel(aoSampler, (float2(pixel) + 0.5f) / textureSize, 0.0f).r;
+}
+
 // ---- Fresnel (scalar overload for FullSample compatibility) ----
 float Schlick_Fresnel(float F0, float cosTheta)
 {

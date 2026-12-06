@@ -1366,7 +1366,7 @@ public:
             PROFILE_GPU_SCOPED("OIT Resolve", commandList);
 
             srrhi::OitResolveConstants rc;
-            rc.SetLayers(uint32_t(std::max(1, g_Renderer.m_OitLayers)));
+            rc.SetLayers(uint32_t(std::max(1, Config::Get().m_OitLayers)));
             rc.SetWidth(g_Renderer.m_RHI->m_SwapchainExtent.x);
             nvrhi::BufferHandle resolveCB = g_Renderer.m_RHI->m_NvrhiDevice->createBuffer(
                 nvrhi::utils::CreateVolatileConstantBufferDesc((uint32_t)sizeof(rc), "OitResolveCB", 1));
@@ -1409,7 +1409,7 @@ private:
     // The node-pool capacity for the current --oit-pool-mb budget.
     uint32_t OitPoolCount() const
     {
-        const uint64_t bytes = uint64_t(std::max(1, g_Renderer.m_OitPoolMiB)) * 1024ull * 1024ull;
+        const uint64_t bytes = uint64_t(std::max(1, Config::Get().m_OitPoolMiB)) * 1024ull * 1024ull;
         return uint32_t(std::max<uint64_t>(1ull, bytes / sizeof(srrhi::OitNode)));
     }
 };

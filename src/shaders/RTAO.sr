@@ -1,0 +1,185 @@
+// RTAO resource declarations: shared constants and one srinput per pass.
+// srrhi generates src/shaders/srrhi/cpp/RTAO.h and srrhi/hlsl/RTAO.hlsli from this file.
+
+#include "Common.sr"
+#include "Instance.sr"
+#include "Mesh.sr"
+
+cbuffer RTAOConstants
+{
+    PlanarViewConstants m_View;
+    float4 m_CameraPos;
+    uint2  m_RenderSize;       // AO resolution
+    uint2  m_DisplaySize;      // swapchain resolution
+    uint   m_FrameIndex;
+    uint   m_Scale;            // 1, 2, 4
+    uint   m_Spp;
+    uint   m_CbCheckerboard;
+    uint   m_CbDenoise;
+    uint   m_CbQuality;
+    uint   m_MaxTspp;
+    uint   m_HistoryValid;     // 0 on the first frame / after a resize / scene reload
+    uint   m_SpatialIterations;
+    uint   m_DebugView;
+    float  m_RayLength;               // TMax actually traced
+    float  m_MaxTheoreticalRayLength; // used only by the falloff
+    float  m_RayBias;
+    float  m_MinAmbient;
+    float  m_FalloffDecay;
+    float  m_DiffuseReflectanceScale;
+    float  m_TemporalAlphaMin;
+    float  m_StdDevGamma;
+    float  m_MinStdDev;
+    float  m_DepthSigma;
+    float  m_NormalSigma;
+    float  m_LuminanceSigma;
+    float  m_SpatialSigma;
+    float  m_DisocclusionDecay;
+    uint   m_ApproximateInterreflections;
+    uint   m_Pad0;
+    uint   m_Pad1;
+    uint   m_Pad2;
+};
+
+// ---- Ray trace -----------------------------------------------------------------
+srinput RTAORayTraceInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float>  m_Depth;
+    Texture2D<float2> m_Normals;
+    Texture2D<float4> m_Albedo;
+    Texture2D<float4> m_BlueNoise;
+
+    RaytracingAccelerationStructure m_SceneAS;
+    StructuredBuffer<PerInstanceData>   m_Instances;
+    StructuredBuffer<MeshData>          m_MeshData;
+    StructuredBuffer<MaterialConstants> m_Materials;
+    StructuredBuffer<uint>              m_Indices;
+    StructuredBuffer<VertexQuantized>   m_Vertices;
+
+    RWTexture2D<float> m_RawAO;
+    RWTexture2D<float> m_HitDistance;
+    RWTexture2D<float> m_LinearDepth;
+    RWTexture2D<uint>  m_NormalHistory;
+    RWTexture2D<float> m_DepthHistory;
+};
+
+// ---- Temporal reprojection -----------------------------------------------------
+srinput RTAOTemporalInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float>  m_RawAO;
+    Texture2D<float>  m_LinearDepth;
+    Texture2D<uint>   m_CurrentNormal;
+    Texture2D<float2> m_Motion;
+
+    Texture2D<float> m_HistoryAO;
+    Texture2D<float> m_HistoryMoment;
+    Texture2D<uint>  m_HistoryTspp;
+    Texture2D<uint>  m_HistoryNormal;
+    Texture2D<float> m_HistoryDepth;
+
+    RWTexture2D<float> m_ReprojectedAO;
+    RWTexture2D<float> m_ReprojectedMoment;
+    RWTexture2D<uint>  m_ReprojectedTspp;
+    RWTexture2D<float> m_Validity;
+};
+
+// ---- Variance ------------------------------------------------------------------
+srinput RTAOVarianceInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float> m_RawAO;
+    Texture2D<float> m_LinearDepth;
+    Texture2D<uint>  m_CurrentNormal;
+    Texture2D<float> m_ReprojectedAO;
+    Texture2D<float> m_ReprojectedMoment;
+    Texture2D<uint>  m_ReprojectedTspp;
+
+    RWTexture2D<float> m_Variance;
+};
+
+// ---- Temporal blend ------------------------------------------------------------
+srinput RTAOBlendInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float> m_RawAO;
+    Texture2D<float> m_ReprojectedAO;
+    Texture2D<float> m_ReprojectedMoment;
+    Texture2D<uint>  m_ReprojectedTspp;
+    Texture2D<float> m_Variance;
+
+    RWTexture2D<float> m_TemporalAO;
+    RWTexture2D<float> m_OutMoment;
+    RWTexture2D<uint>  m_OutTspp;
+};
+
+// ---- A-trous spatial filter ----------------------------------------------------
+cbuffer RTAOSpatialPC
+{
+    uint m_Iteration;
+};
+
+srinput RTAOSpatialInputs
+{
+    [push_constant]
+    RTAOSpatialPC m_PC;
+
+    RTAOConstants m_Const;
+
+    Texture2D<float> m_InputAO;
+    Texture2D<float> m_Variance;
+    Texture2D<float> m_LinearDepth;
+    Texture2D<uint>  m_CurrentNormal;
+    Texture2D<float> m_HitDistance;
+    Texture2D<uint>  m_Tspp;
+
+    RWTexture2D<float> m_OutputAO;
+};
+
+// ---- Disocclusion blur ---------------------------------------------------------
+srinput RTAODisocclusionInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float> m_InputAO;
+    Texture2D<float> m_LinearDepth;
+    Texture2D<uint>  m_CurrentNormal;
+    Texture2D<uint>  m_Tspp;
+
+    RWTexture2D<float> m_OutputAO;
+};
+
+// ---- Upsample ------------------------------------------------------------------
+srinput RTAOUpsampleInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float>  m_CoarseAO;
+    Texture2D<float>  m_CoarseLinearDepth;
+    Texture2D<uint>   m_CoarseNormal;
+    Texture2D<float>  m_FullDepth;
+    Texture2D<float2> m_FullNormals;
+
+    RWTexture2D<float> m_OutputAO;
+};
+
+// ---- Debug resolve -------------------------------------------------------------
+srinput RTAODebugInputs
+{
+    RTAOConstants m_Const;
+
+    Texture2D<float>  m_RawAO;
+    Texture2D<float>  m_DenoisedAO;
+    Texture2D<float>  m_HitDistance;
+    Texture2D<uint>   m_Tspp;
+    Texture2D<float>  m_Variance;
+    Texture2D<float2> m_FullNormals;
+    Texture2D<float>  m_Validity;
+
+    RWTexture2D<float4> m_DebugOutput;
+};

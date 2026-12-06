@@ -306,6 +306,8 @@ srinput ResamplingPassInputs
     RWStructuredBuffer<SecondaryGBufferData>    m_SecondaryGBuffer;
     RWTexture2D<float4>                         m_DiffuseLighting;
     RWTexture2D<float4>                         m_SpecularLighting;
+    // Denoised RTAO coefficient; the white fallback keeps the multiply an identity when RTAO is off.
+    Texture2D<float>                            m_RTAO;
     // DEBUG: per-pixel secondary-surface emission written by GI FinalShading
     // for visual inspection in PIX (and optional on-screen display).
     RWTexture2D<float4>                         m_GIDebugEmission;

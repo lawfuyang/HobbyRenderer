@@ -35,6 +35,15 @@ order-independent transparency, and sampler-feedback virtual texturing.
 - **NRD REBLUR denoising**: diffuse + specular REBLUR with anti-firefly filtering, 3×3 hit-distance
   reconstruction, and NRD-pack normal/roughness input
 - **Ray-traced shadows**: inline ray queries for the sun, with an option to disable shadow tracing
+- **Ray-traced ambient occlusion**: inline ray queries trace a cosine-weighted hemisphere into a scalar
+  visibility term, then temporal reprojection, a variance estimate, a variance-guided temporal blend and an
+  A-trous spatial filter, with a bilateral upsample for half/quarter resolution. AO scales the indirect
+  diffuse only — direct light and specular are untouched. **Ships off** (`--rtao` opts in): it costs a
+  full-resolution ray cast and filter chain (about 3 ms at 1080p in the Bistro capture) while the term it
+  attenuates is a small part of the lit frame, so the visible difference in the final image is marginal.
+  The RTAO panel node and Debug Mode 14 expose every buffer (raw/denoised AO, hit distance, history length,
+  variance, reprojection validity, occlusion and an A/B split), and the resolution, ray length, spp,
+  checkerboard, alpha-aware traversal, history cap and spatial-iteration count are all live controls
 
 ### Geometry and acceleration structures
 - **GPU-driven geometry**: one mesh-shader workgroup per cluster, dispatched indirectly over the visible
@@ -219,6 +228,7 @@ Every switch is parsed in `src/Config.cpp`; the useful ones:
 | `--hide-ui` | draw no ImGui windows |
 | `--screenshot-frame <n>` | write `bin/screenshot.png` on frame n and exit |
 | `--enable-omm`, `--omm-max-level`, `--omm-target-edge`, `--omm-debug` | opacity micromaps |
+| `--rtao`, `--rtao-res <1\|2\|4>`, `--rtao-spp <1..4>`, `--rtao-debug <0..9>` | ray-traced ambient occlusion (off by default; see the RTAO panel and Debug Mode 14 for its buffers) |
 | `--cluster-debug <0\|1\|2\|4>` | cluster debug view: off, cluster ids, LOD ramp, traversal counters |
 | `--cluster-error <px>`, `--cluster-force-lod <n>`, `--cluster-max <n>` | cluster cut: pixel error, forced level, cluster cap |
 | `--cluster-no-culling`, `--cluster-two-pass <0\|1>`, `--cluster-discrete-lod <0\|1>` | cluster cut: isolation, second pass, discrete LOD |

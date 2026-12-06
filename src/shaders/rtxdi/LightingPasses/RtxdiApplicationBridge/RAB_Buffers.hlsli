@@ -68,6 +68,7 @@
 #define t_MaterialConstants         srrhi::ResamplingPassInputs::GetMaterialConstants()
 #define t_SceneIndices              srrhi::ResamplingPassInputs::GetSceneIndices()
 #define t_SceneVertices             srrhi::ResamplingPassInputs::GetSceneVertices()
+#define t_RTAO                      srrhi::ResamplingPassInputs::GetRTAO()
 
 // UAVs
 #define u_LightReservoirs           srrhi::ResamplingPassInputs::GetLightReservoirs()

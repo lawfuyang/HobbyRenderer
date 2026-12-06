@@ -443,9 +443,8 @@ bool Renderer::InitializeGPUStack(SDL_Window* window)
     m_bComputeRaster = Config::Get().m_bComputeRaster;
     SDL_Log("[Init] Compute software raster: %s (half-extent <= %.1f px)", m_bComputeRaster ? "on" : "off",
             static_cast<double>(Config::Get().m_ComputeRasterPixels));
-    m_OitLayers = Config::Get().m_OitLayers;
-    m_OitPoolMiB = Config::Get().m_OitPoolMiB;
-    SDL_Log("[Init] Transparent technique: list OIT (layers %d, pool %d MB)", m_OitLayers, m_OitPoolMiB);
+    SDL_Log("[Init] Transparent technique: list OIT (layers %d, pool %d MB)", Config::Get().m_OitLayers,
+            Config::Get().m_OitPoolMiB);
     if (Config::Get().m_bNoTAA)
         m_bTAAEnabled = false;
     if (Config::Get().m_OmmDebugPrimitive >= 0 || Config::Get().m_OmmDumpMipsPrimitive >= 0)
@@ -1684,6 +1683,8 @@ void Renderer::ScheduleAndRunAllRenderers()
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("VisibilityResolveRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("HZBGeneratorPhase2"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("TLASRenderer"));
+        // After the TLAS is current, and before SHARC and the deferred pass that multiply AO into the indirect light.
+        m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("RTAORenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("SHARCRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("RTXDIRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("DeferredRenderer"));
@@ -1723,6 +1724,8 @@ void Renderer::ScheduleDebugView()
     schedule("VisibilityResolveRenderer");
     schedule("HZBGeneratorPhase2");
     schedule("TLASRenderer");
+    // The RTAO views need geometry and a current TLAS, so the pass goes here and gates itself on its own view.
+    schedule("RTAORenderer");
     schedule("RTXDIRenderer");
 
     // Resolve the inspected property from the G-buffer and tonemap it, with TAA and bloom out of the way.

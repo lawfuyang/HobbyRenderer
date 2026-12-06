@@ -233,6 +233,9 @@ void SharcIndirectQuery_CSMain(uint2 GlobalIndex : SV_DispatchThreadID)
     // u_DiffuseLighting (isFirstPass=false), then NRD-pack the combined signal
     // (isLastPass=true). hitT=0 matches the existing GI FinalShading.hlsl behavior.
     // SHARC has no specular indirect — specular channel is left as DI-only.
+    // AO attenuates the SHARC indirect diffuse; the direct DI already in u_DiffuseLighting is untouched.
+    demodulatedDiffuse *= SampleAmbientOcclusion(t_RTAO, pixelPosition, float2(RAB_GetRenderSize()));
+
     StoreShadingOutput(GlobalIndex, pixelPosition,
         primarySurface.viewDepth, primarySurface.material.roughness,
         demodulatedDiffuse, /*specular=*/float3(0, 0, 0),

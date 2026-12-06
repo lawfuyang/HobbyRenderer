@@ -24,6 +24,8 @@ static const StructuredBuffer<uint>                     g_Indices            = s
 static const StructuredBuffer<srrhi::GPULight>          g_Lights             = srrhi::DeferredLightingInputs::GetLights();
 static const Texture2D<float4>                          g_RTXDIDIComposited  = srrhi::DeferredLightingInputs::GetRTXDIDIComposited();
 static const Texture2D<float4>                          g_SHARCIndirect      = srrhi::DeferredLightingInputs::GetSHARCIndirect();
+static const Texture2D<float>                           g_RTAO               = srrhi::DeferredLightingInputs::GetRTAODenoisedAO();
+static const Texture2D<float4>                          g_RTAODebug          = srrhi::DeferredLightingInputs::GetRTAODebug();
 
 float4 DeferredLighting_PSMain(FullScreenVertexOut input) : SV_Target
 {
@@ -75,6 +77,9 @@ float4 DeferredLighting_PSMain(FullScreenVertexOut input) : SV_Target
 
         if (g_Deferred.m_DebugMode == srrhi::CommonConsts::DEBUG_MODE_STREAMING_MIP)
             return float4(emissive, alpha); // the base pass writes this view into the emissive target
+
+        if (g_Deferred.m_DebugMode == srrhi::CommonConsts::DEBUG_MODE_RTAO)
+            return float4(g_RTAODebug.Load(uint3(uvInt, 0)).rgb, 1.0f);
 
         // Every remaining view (instances, clusters, cluster LOD/triangles, LOD) writes its colour
         // into the albedo target; passing it through unlit is what makes it readable, and lighting it would
@@ -131,7 +136,11 @@ float4 DeferredLighting_PSMain(FullScreenVertexOut input) : SV_Target
     if (g_Deferred.m_IndirectLightingMode == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC)
     {
         // SHARC cache stores outgoing indirect radiance (BRDF already baked in during the Update pass). Add directly � no further BRDF modulation needed.
-        color += g_SHARCIndirect.Load(uint3(uvInt, 0)).rgb;
+        // AO attenuates the indirect diffuse only; direct sun/local lighting above is untouched.
+        float ao = (g_Deferred.m_UseRTAO != 0)
+            ? SampleAmbientOcclusion(g_RTAO, uvInt, g_Deferred.m_View.m_ViewportSize)
+            : 1.0f;
+        color += g_SHARCIndirect.Load(uint3(uvInt, 0)).rgb * ao;
     }
 
     return float4(color, alpha);

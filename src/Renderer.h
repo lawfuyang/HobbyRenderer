@@ -253,6 +253,17 @@ public:
     // RT shadows belong to the lit image, which a debug view replaces; the rays are pure cost there.
     bool IsRTShadowEnabled() const { return m_EnableRTShadows && !IsDebugViewActive(); }
 
+    // True when AO takes part this frame. It needs a current TLAS and a ray-tracable scene, and it has no reader in
+    // the reference path tracer or in a debug view other than its own -- there it would be traced for nothing.
+    bool IsRTAOUsed() const
+    {
+        if (!Config::Get().m_bEnableRTAO || m_Mode == RenderingMode::ReferencePathTracer)
+            return false;
+        if (m_Scene.IsRayTracingDisabled() || !m_Scene.m_TLAS)
+            return false;
+        return !IsDebugViewActive() || GetDebugView() == static_cast<uint32_t>(srrhi::CommonConsts::DEBUG_MODE_RTAO);
+    }
+
     // Set whenever the rendering mode changes. The cluster LOD patch rewrites the TLAS instance descriptions every
     // raster frame, so entering a mode that traces LOD 0 geometry has to rebuild the TLAS from the CPU copy first.
     bool m_bRestoreLOD0TLAS = false;
@@ -488,7 +499,6 @@ public:
     bool m_EnableAutoExposure = true;
 
     bool m_EnableBloom = true;
-    bool m_DebugBloom = false;
     float m_BloomIntensity = 0.005f;
 
     // ReSTIR DI settings
@@ -535,10 +545,6 @@ public:
 
     // Environment Lighting settings
     bool m_EnableSky = true;
-
-    // Linked-list OIT for the transparent bucket (read by the transparent pass).
-    int m_OitLayers = 8;
-    int m_OitPoolMiB = 128;
 
     // Effective sampler feedback state — see IsSamplerFeedbackEnabled().
     bool m_bSamplerFeedbackEnabled = false;

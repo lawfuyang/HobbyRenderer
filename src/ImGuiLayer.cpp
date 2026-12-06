@@ -112,7 +112,8 @@ void ImGuiLayer::UpdateFrame()
             "Streaming Mip",
             "Cluster IDs",
             "Cluster LOD Level",
-            "Triangles"
+            "Triangles",
+            "RTAO"
         };
         ImGui::Combo("Debug Mode", &Config::Get().m_DebugMode, kDebugModes, IM_ARRAYSIZE(kDebugModes));
 
@@ -205,6 +206,50 @@ void ImGuiLayer::UpdateFrame()
                     int debugMode = static_cast<int>(g_Renderer.m_SHARCDebugMode);
                     if (ImGui::Combo("SHARC Debug", &debugMode, debugModes, IM_ARRAYSIZE(debugModes)))
                         g_Renderer.m_SHARCDebugMode = static_cast<uint32_t>(debugMode);
+                }
+
+                ImGui::TreePop();
+            }
+
+            // ── Ray-traced Ambient Occlusion ─────────────────────────────────
+            // AO scales indirect diffuse only, so its controls sit with the technique that produces it.
+            if (ImGui::TreeNode("RTAO"))
+            {
+                bool bEnableRTAO = Config::Get().m_bEnableRTAO;
+                if (ImGui::Checkbox("Enable RTAO", &bEnableRTAO))
+                    Config::Get().SetRTAOEnabled(bEnableRTAO);
+
+                // The shader divides the pixel extent by the scale, so the row carries the divisor beside the name.
+                static const char* kRTAOResolutionNames[] = { "Full", "Half", "Quarter" };
+                static const int kRTAOResolutionScales[] = { 1, 2, 4 };
+                int resolutionIndex = 0;
+                for (int i = 0; i < IM_ARRAYSIZE(kRTAOResolutionNames); ++i)
+                {
+                    if (kRTAOResolutionScales[i] == Config::Get().m_RTAOResScale)
+                        resolutionIndex = i;
+                }
+                if (ImGui::Combo("Resolution", &resolutionIndex, kRTAOResolutionNames, IM_ARRAYSIZE(kRTAOResolutionNames)))
+                {
+                    Config::Get().m_RTAOResScale = kRTAOResolutionScales[resolutionIndex];
+                }
+
+                ImGui::SliderInt("Rays per pixel", &Config::Get().m_RTAOSpp, 1, 4);
+                ImGui::Checkbox("Checkerboard", &Config::Get().m_bRTAOCheckerboard);
+                ImGui::Checkbox("Alpha-aware rays", &Config::Get().m_bRTAOQuality);
+                ImGui::SliderFloat("Ray length", &Config::Get().m_RTAORayLength, 1.0f, 100.0f, "%.1f");
+
+                ImGui::Checkbox("Denoise", &Config::Get().m_bRTAODenoise);
+                ImGui::SliderInt("Max history", &Config::Get().m_RTAOMaxTspp, 1, 100);
+                ImGui::SliderInt("Spatial iterations", &Config::Get().m_RTAOSpatialIterations, 0, 5);
+
+                static const char* kRTAODebugViews[] = {
+                    "Off", "Denoised AO", "Raw AO", "Hit distance", "History length",
+                    "Variance", "Normal", "Reprojection", "Occlusion", "A/B"
+                };
+                if (ImGui::Combo("Debug view", &Config::Get().m_RTAODebugView, kRTAODebugViews, IM_ARRAYSIZE(kRTAODebugViews)))
+                {
+                    // Same rule the command line uses: a sub-view drives the pass and the global debug view.
+                    Config::Get().SetRTAODebugView(Config::Get().m_RTAODebugView);
                 }
 
                 ImGui::TreePop();
@@ -338,7 +383,6 @@ void ImGuiLayer::UpdateFrame()
             if (ImGui::TreeNode("Bloom"))
             {
                 ImGui::Checkbox("Enable Bloom", &g_Renderer.m_EnableBloom);
-                ImGui::Checkbox("Debug Bloom Only", &g_Renderer.m_DebugBloom);
                 ImGui::DragFloat("Bloom Intensity", &g_Renderer.m_BloomIntensity, 0.001f, 0.0f, 1.0f);
                 ImGui::DragFloat("Bloom Knee", &g_Renderer.m_BloomKnee, 0.01f, 0.0f, 1.0f);
                 ImGui::DragFloat("Bloom Threshold", &g_Renderer.m_BloomThreshold, 0.01f, 0.0f, 10.0f);
