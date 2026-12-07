@@ -162,8 +162,8 @@ void PrintHelp()
     SDL_Log("  --debug <n>                      Base pass debug view (0 none, 1 instances, 2 world normals, 3 albedo, 11-13 cluster views)");
     SDL_Log("  --no-rt-shadows                  Disable ray-traced sun shadows (isolates the draw path in an A/B)");
     SDL_Log("  --no-restir-di                   Disable ReSTIR DI, so the sun shadow is one hard ray per pixel");
-    SDL_Log("  --ao <rtao|cortao|off>           Ambient-occlusion solution (default off)");
-    SDL_Log("  --ao-strength <f>                Occlusion multiplier: 0 off, 1 = the buffer, >1 exaggerated (default 1)");
+    SDL_Log("  --ao <rtao|cortao|off>           Ambient-occlusion solution (default cortao)");
+    SDL_Log("  --ao-strength <f>                Occlusion multiplier: 0 off, 1 = the buffer, >1 exaggerated (default 2)");
     SDL_Log("  --rtao                           Enable ray-traced ambient occlusion (the RTAO technique)");
     SDL_Log("  --no-rtao, --no-ao               Disable ambient occlusion");
     SDL_Log("  --rtao-res <1|2|4>               RTAO resolution divisor: full, half or quarter (default 1)");

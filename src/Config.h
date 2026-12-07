@@ -126,16 +126,17 @@ struct Config
     // instead of the RTXDI chain, which is the path an OMM A/B compares on both sides.
     bool m_bNoReSTIRDI = false;
 
-    // Ambient occlusion: a scalar ambient coefficient multiplied into the indirect diffuse. Off by
-    // default; the AO panel and Debug Mode 14 expose the buffers. The technique selects which pass
-    // writes the attachment.
-    bool m_bEnableAO = false;
-    AOTechnique m_AOTechnique = AOTechnique::RTAO;
+    // Ambient occlusion: a scalar ambient coefficient multiplied into the indirect diffuse. On by default
+    // with CORTAO, which needs no TLAS; the AO panel and Debug Mode 14 expose the buffers. The technique
+    // selects which pass writes the attachment.
+    bool m_bEnableAO = true;
+    AOTechnique m_AOTechnique = AOTechnique::CORTAO;
     // How strongly the AO attachment attenuates indirect light: 0 leaves it untouched, 1 is the buffer as
     // computed, above 1 exaggerates it (a multiple of the buffer's own occlusion, clamped). Shared by both
     // techniques, and the only artistic knob AO gets — it scales occlusion, never direct light, because AO
-    // is a property of the ambient/indirect term.
-    float m_AOStrength = 1.0f;
+    // is a property of the ambient/indirect term. 2 doubles the darkening, which is what makes the effect
+    // read against the direct term that dominates the lit frame.
+    float m_AOStrength = 2.0f;
 
     // RTAO (inline ray queries): resolution, rays, denoiser and its sub-view.
     // AO resolution divisor: 1 = full res, 2 = half, 4 = quarter. A coarser buffer trades contact-detail
