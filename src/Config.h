@@ -1,5 +1,13 @@
 #pragma once
 
+// Which ambient-occlusion solution scales the indirect diffuse. Both produce the same single-channel
+// attachment, so the consumers do not care which one ran.
+enum class AOTechnique : uint32_t
+{
+    RTAO = 0,   // inline ray queries against the TLAS, temporally denoised
+    CORTAO = 1  // screen-space circular occluders, no TLAS, filtered by TAA
+};
+
 struct Config
 {
     // Graphics settings
@@ -118,11 +126,18 @@ struct Config
     // instead of the RTXDI chain, which is the path an OMM A/B compares on both sides.
     bool m_bNoReSTIRDI = false;
 
-    // Ray-traced ambient occlusion: a scalar ambient coefficient traced by inline ray queries and multiplied
-    // into the indirect diffuse. Off by default: the term it scales is a small part of the lit frame, so the
-    // visible change is marginal against a full-resolution cast of ~3 ms, and --rtao is left as an opt-in for
-    // inspecting the AO buffers (Debug Mode 14 / the RTAO panel).
-    bool m_bEnableRTAO = false;
+    // Ambient occlusion: a scalar ambient coefficient multiplied into the indirect diffuse. Off by
+    // default; the AO panel and Debug Mode 14 expose the buffers. The technique selects which pass
+    // writes the attachment.
+    bool m_bEnableAO = false;
+    AOTechnique m_AOTechnique = AOTechnique::RTAO;
+    // How strongly the AO attachment attenuates indirect light: 0 leaves it untouched, 1 is the buffer as
+    // computed, above 1 exaggerates it (a multiple of the buffer's own occlusion, clamped). Shared by both
+    // techniques, and the only artistic knob AO gets — it scales occlusion, never direct light, because AO
+    // is a property of the ambient/indirect term.
+    float m_AOStrength = 1.0f;
+
+    // RTAO (inline ray queries): resolution, rays, denoiser and its sub-view.
     // AO resolution divisor: 1 = full res, 2 = half, 4 = quarter. A coarser buffer trades contact-detail
     // sharpness for tracing cost, which the upsample hides most of.
     int m_RTAOResScale = 1;
@@ -143,12 +158,22 @@ struct Config
     // RTAO sub-view: 0 off, 1..9 selects the buffer shown when the global Debug Mode is RTAO.
     int m_RTAODebugView = 0;
 
+    // CORTAO (screen-space circular occluders): quality, radius and prefilter.
+    // Quality/performance trade-off: samples per pixel. Shader permutations exist for 4, 8, 16 and 32.
+    int m_CortaoSamples = 16;
+    // Largest world-space occluder radius, in world units.
+    float m_CortaoRadius = 1.0f;
+    // Largest screen-space radius as a fraction of the frame height (0.1-0.25 recommended).
+    float m_CortaoScreenRadiusRatio = 0.2f;
+    // Sparse bilateral prefilter before TAA; off shows the raw estimate (noisy, for an A/B).
+    bool m_bCortaoFilter = true;
+
     // A sub-view implies the pass and the global debug view, and disabling the pass ends its own view, so the
     // command line and the panel cannot disagree about what is shown.
     void SetRTAODebugView(int view);
-    void SetRTAOEnabled(bool bEnabled)
+    void SetAOEnabled(bool bEnabled)
     {
-        m_bEnableRTAO = bEnabled;
+        m_bEnableAO = bEnabled;
         if (!bEnabled)
             SetRTAODebugView(0);
     }

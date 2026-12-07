@@ -474,6 +474,10 @@ the same view of the same work.
 | `rtxdi/…/SpatialResampling_main` | ×0.994 | ×0.997 | ×1.004 |
 | `MaskedPass`, `Opaque Renderer`, `REBLUR_*`, `FSR3 TAA` | ×1.000 | ×1.000 | ×1.000 |
 
+`rtxdi/…/SharcIndirectQuery` has since been removed from the frame — the SHARC query now runs once, in
+`SHARCRenderer`, at full resolution — so a fresh capture of the same view shows one fewer pass than
+this table; the numbers above are from the capture taken while it existed.
+
 Reading: the masks are **active** (only the ray-query passes move) and they **cut texture traffic**
 (5–10 % fewer L1 sectors, 2–6 % less DRAM) but **add shader work** (33–57 % more instructions),
 because every non-opaque instance is built with `InstanceFlags::ForceNonOpaque`, which turns

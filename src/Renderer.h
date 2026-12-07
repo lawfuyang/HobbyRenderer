@@ -250,18 +250,46 @@ public:
                IsReSTIRDIUsed();
     }
 
+    // True when the full-resolution SHARC indirect is denoised this frame: the image DeferredRenderer
+    // composes is then g_RG_SHARCIndirectDenoised rather than the raw query output. RTXDIRenderer owns that
+    // denoiser, so it and the compose pass must ask the same question. A SHARC debug view draws a
+    // visualization rather than radiance, which the denoiser would smear.
+    bool IsSHARCIndirectDenoised() const
+    {
+        return IsSHARCUsed() && IsReSTIRDIUsed() && m_EnableReSTIRDenoising && m_SHARCDebugMode == 0;
+    }
+
     // RT shadows belong to the lit image, which a debug view replaces; the rays are pure cost there.
     bool IsRTShadowEnabled() const { return m_EnableRTShadows && !IsDebugViewActive(); }
 
-    // True when AO takes part this frame. It needs a current TLAS and a ray-tracable scene, and it has no reader in
-    // the reference path tracer or in a debug view other than its own -- there it would be traced for nothing.
+    // True when an AO solution takes part this frame. Neither technique has a reader in the reference path
+    // tracer or in a debug view other than its own -- there it would be computed for nothing.
+    bool IsAOUsed() const
+    {
+        if (!Config::Get().m_bEnableAO || m_Mode == RenderingMode::ReferencePathTracer)
+            return false;
+        if (IsDebugViewActive() && GetDebugView() != static_cast<uint32_t>(srrhi::CommonConsts::DEBUG_MODE_RTAO))
+            return false;
+
+        // The selected technique must actually be able to run: a consumer reads the attachment whenever this
+        // returns true, so it has to agree with the producer's own gate.
+        if (Config::Get().m_AOTechnique == AOTechnique::CORTAO)
+            return true;
+
+        // RTAO needs a current TLAS and a ray-tracable scene.
+        return !m_Scene.IsRayTracingDisabled() && m_Scene.m_TLAS;
+    }
+
+    // RTAO additionally needs a current TLAS and a ray-tracable scene.
     bool IsRTAOUsed() const
     {
-        if (!Config::Get().m_bEnableRTAO || m_Mode == RenderingMode::ReferencePathTracer)
-            return false;
-        if (m_Scene.IsRayTracingDisabled() || !m_Scene.m_TLAS)
-            return false;
-        return !IsDebugViewActive() || GetDebugView() == static_cast<uint32_t>(srrhi::CommonConsts::DEBUG_MODE_RTAO);
+        return IsAOUsed() && Config::Get().m_AOTechnique == AOTechnique::RTAO;
+    }
+
+    // CORTAO is screen-space: no TLAS, no ray queries.
+    bool IsCortaoUsed() const
+    {
+        return IsAOUsed() && Config::Get().m_AOTechnique == AOTechnique::CORTAO;
     }
 
     // Set whenever the rendering mode changes. The cluster LOD patch rewrites the TLAS instance descriptions every

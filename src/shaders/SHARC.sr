@@ -48,6 +48,8 @@ cbuffer SHARCConstants
     float4x4 m_MatClipToWorld;       // clip-to-world (jittered) for ReconstructWorldPos
     float3   m_CameraPositionPrev;   // previous-frame camera world position (for resolve)
     uint     m_SHARCDebugMode;       // SHARCDebugMode enum value (0 = off)
+    float    m_NearZ;                // reverse-Z: depth = nearZ / viewZ, which the NRD hit-distance packing needs
+    float3   m_ReblurHitDistParams;  // REBLUR hit-distance normalization (A, B, C); must match nrd::ReblurSettings
 };
 
 // ---------------------------------------------------------------------------
@@ -110,8 +112,6 @@ srinput SHARCQueryInputs
     // GBuffer inputs (read)
     Texture2D<float>    m_Depth;
     Texture2D<float2>   m_Normals;
-    Texture2D<float4>   m_Albedo;
-    Texture2D<float2>   m_ORM;
 
     // SHARC cache (read-only)
     RWStructuredBuffer<uint64_t>          m_HashEntries;

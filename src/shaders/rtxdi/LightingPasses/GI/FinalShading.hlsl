@@ -201,7 +201,7 @@ void main(uint2 GlobalIndex : SV_DispatchThreadID)
 
     // AO attenuates the indirect diffuse term only; specular indirect and the direct DI channel are untouched.
     if (g_Const.debugVisualizeGIEmission == 0)
-        diffuse *= SampleAmbientOcclusion(t_RTAO, pixelPosition, float2(RAB_GetRenderSize()));
+        diffuse *= SampleAmbientOcclusion(t_RTAO, pixelPosition, float2(RAB_GetRenderSize()), g_Const.aoStrength);
 
     StoreShadingOutput(GlobalIndex, pixelPosition,
         primarySurface.viewDepth, primarySurface.material.roughness, diffuse, specular, 0, false, true);

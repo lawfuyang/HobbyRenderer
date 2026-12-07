@@ -7,6 +7,10 @@
 #include "srrhi/hlsl/GPULight.hlsli"
 #include "srrhi/hlsl/DeferredLighting.hlsli"
 
+#ifdef WITH_NRD
+#include <NRD.hlsli>
+#endif
+
 static const srrhi::DeferredLightingConstants g_Deferred = srrhi::DeferredLightingInputs::GetDeferredCB();
 
 static const Texture2D<float4>                          g_GBufferAlbedo      = srrhi::DeferredLightingInputs::GetGBufferAlbedo();
@@ -112,7 +116,7 @@ float4 DeferredLighting_PSMain(FullScreenVertexOut input) : SV_Target
     float3 color = 0;
     if (g_Deferred.m_UseReSTIRDI != 0)
     {
-        // CompositingPass already remodulated DI by albedo and added emissive
+        // CompositingPass already remodulated DI by albedo and added emissive.
         color = g_RTXDIDIComposited.Load(uint3(uvInt, 0)).rgb;
     }
     else
@@ -133,14 +137,29 @@ float4 DeferredLighting_PSMain(FullScreenVertexOut input) : SV_Target
     }
 
     // ---- SHARC Indirect ----
-    if (g_Deferred.m_IndirectLightingMode == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC)
+    // The cache query writes NRD-packed DEMODULATED radiance (YCoCg + normalised hit distance) so the
+    // full-resolution image can be denoised; undo both packings, apply this surface's BSDF, then the
+    // ambient occlusion. Filtering the indirect before this pass is what keeps it quiet; multiplying the
+    // AO here, per pixel, is what keeps the occlusion detail.
+    if (g_Deferred.m_IndirectLightingMode == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC ||
+        g_Deferred.m_IndirectLightingMode == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_RESTIR_GI_SHARC)
     {
-        // SHARC cache stores outgoing indirect radiance (BRDF already baked in during the Update pass). Add directly � no further BRDF modulation needed.
-        // AO attenuates the indirect diffuse only; direct sun/local lighting above is untouched.
-        float ao = (g_Deferred.m_UseRTAO != 0)
-            ? SampleAmbientOcclusion(g_RTAO, uvInt, g_Deferred.m_View.m_ViewportSize)
+        // Ambient occlusion attenuates indirect light only. It is applied here, to the final
+        // full-resolution indirect result, not inside the indirect estimator: the cache/ReSTIR radiance
+        // is low frequency, so multiplying it per pixel here is what keeps the AO detail.
+        const float ao = (g_Deferred.m_UseRTAO != 0)
+            ? SampleAmbientOcclusion(g_RTAO, uvInt, g_Deferred.m_View.m_ViewportSize, g_Deferred.m_AOStrength)
             : 1.0f;
-        color += g_SHARCIndirect.Load(uint3(uvInt, 0)).rgb * ao;
+
+        const float4 packed = g_SHARCIndirect.Load(uint3(uvInt, 0));
+#ifdef WITH_NRD
+        const float3 indirectRadiance = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(packed).rgb;
+#else
+        const float3 indirectRadiance = packed.rgb;
+#endif
+        // The cached radiance already carries the hit surface's BSDF but not this one's, so the primary
+        // throughput goes on here — after the denoiser, so albedo edges are not averaged across.
+        color += indirectRadiance * (baseColor * (1.0f - metallic)) * ao;
     }
 
     return float4(color, alpha);

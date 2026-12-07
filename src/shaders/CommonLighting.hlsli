@@ -18,10 +18,15 @@ float calcLuminance(float3 c) { return Luminance(c); }
 // The ambient-occlusion attachment is resolved at the render resolution, and its stand-in while the pass is off
 // is a 1x1 white texture: sampling by a UV derived from the pass extent returns that single texel for every
 // pixel, and is a 1:1 fetch of the AO buffer while the pass is on.
-float SampleAmbientOcclusion(Texture2D<float> aoTexture, uint2 pixel, float2 textureSize)
+//
+// strength scales the occlusion: 0 leaves the indirect term untouched, 1 is the buffer as computed, and
+// above 1 exaggerates it. It is a multiple of the buffer's own occlusion, not of the light, so 2 means
+// twice the darkening — the result is clamped, so a deep occluder reaches black rather than going negative.
+float SampleAmbientOcclusion(Texture2D<float> aoTexture, uint2 pixel, float2 textureSize, float strength)
 {
     const SamplerState aoSampler = SamplerDescriptorHeap[srrhi::CommonConsts::SAMPLER_LINEAR_CLAMP_INDEX];
-    return aoTexture.SampleLevel(aoSampler, (float2(pixel) + 0.5f) / textureSize, 0.0f).r;
+    const float ao = aoTexture.SampleLevel(aoSampler, (float2(pixel) + 0.5f) / textureSize, 0.0f).r;
+    return saturate(lerp(1.0f, ao, max(strength, 0.0f)));
 }
 
 // ---- Fresnel (scalar overload for FullSample compatibility) ----

@@ -107,7 +107,8 @@ dependencies (the render graph resolves the rest):
 |---|---|
 | `ClearRenderer` | Clears depth/G-buffers/color targets |
 | `TLASRenderer` | Builds/updates the top-level acceleration structure |
-| `RTAORenderer` | Ray-traced ambient occlusion (ray query + temporal/spatial denoiser), multiplied into the indirect diffuse. Off by default: the visible change is marginal against its cost, so `--rtao` is an inspection opt-in |
+| `RTAORenderer` | Ray-traced ambient occlusion, the ray-query alternative to CORTAO: inline ray queries plus a temporal/spatial denoiser, multiplied into the indirect diffuse. `--rtao` selects it; it needs a TLAS |
+| `CortaoRenderer` | Screen-space ambient occlusion from circular occluders: packed-depth/normal prepass, golden-angle main pass through an occluder lookup table, bilateral filter. No TLAS and no ray queries. Writes the same AO attachment as RTAO, so the panel, Debug Mode 14 and every consumer are shared |
 | `OpaqueRenderer` | Base pass: GPU culling + mesh/meshlet raster → G-Buffer |
 | `MaskedPassRenderer` | Alpha-tested geometry (2nd culling phase) |
 | `VisibilityResolveRenderer` | Decodes the cluster ids the two base-pass buckets wrote (`R32_UINT`, one id per pixel) and writes all six G-buffer targets from them; the only producer of the deferred pass' inputs |

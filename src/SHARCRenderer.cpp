@@ -27,7 +27,8 @@ extern RGTextureHandle g_RG_GBufferORM;
 RGBufferHandle  g_RG_SHARCHashEntries;   // RWStructuredBuffer<uint64_t>
 RGBufferHandle  g_RG_SHARCAccumulation;  // RWStructuredBuffer<SharcAccumulationData>  (uint4 per entry)
 RGBufferHandle  g_RG_SHARCResolved;      // RWStructuredBuffer<SharcPackedData>         (float16x4 + 2×uint)
-RGTextureHandle g_RG_SHARCIndirect;      // RWTexture2D<float4>  — screen-space indirect output
+RGTextureHandle g_RG_SHARCIndirect;      // RWTexture2D<float4>  — packed indirect radiance (query output)
+RGTextureHandle g_RG_SHARCIndirectDenoised; // RGBA16F — the same signal after NRD denoising (compose input)
 
 // ============================================================================
 class SHARCRenderer : public IRenderer
@@ -101,18 +102,30 @@ public:
         }
 
         // ------------------------------------------------------------------
-        // Indirect output texture  —  RWTexture2D<float4>  (R11G11B10_FLOAT)
-        //   Screen-resolution; written by the Query pass, read by DeferredRenderer.
+        // Indirect output textures  —  RWTexture2D<float4>  (RGBA16F)
+        //   Screen-resolution. The query writes NRD's packed DEMODULATED radiance (YCoCg + normalised
+        //   hit distance) into g_RG_SHARCIndirect; RTXDIRenderer denoises it into
+        //   g_RG_SHARCIndirectDenoised, which is what DeferredRenderer reads.
         // ------------------------------------------------------------------
         {
             RGTextureDesc td;
             td.m_NvrhiDesc.width        = width;
             td.m_NvrhiDesc.height       = height;
-            td.m_NvrhiDesc.format       = nvrhi::Format::R11G11B10_FLOAT;
+            td.m_NvrhiDesc.format       = nvrhi::Format::RGBA16_FLOAT;
             td.m_NvrhiDesc.isUAV        = true;
             td.m_NvrhiDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
             td.m_NvrhiDesc.debugName    = "SHARC_Indirect";
             renderGraph.DeclareTexture(td, g_RG_SHARCIndirect);
+        }
+        {
+            RGTextureDesc td;
+            td.m_NvrhiDesc.width        = width;
+            td.m_NvrhiDesc.height       = height;
+            td.m_NvrhiDesc.format       = nvrhi::Format::RGBA16_FLOAT;
+            td.m_NvrhiDesc.isUAV        = true;
+            td.m_NvrhiDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+            td.m_NvrhiDesc.debugName    = "SHARC_IndirectDenoised";
+            renderGraph.DeclareTexture(td, g_RG_SHARCIndirectDenoised);
         }
 
         renderGraph.ReadTexture(g_RG_DepthTexture);
@@ -186,6 +199,11 @@ public:
         }
         constants.SetSHARCDebugMode(g_Renderer.m_SHARCDebugMode);
 
+        // The query packs a normalised hit distance for REBLUR, which needs the same normalisation the
+        // denoiser decodes with: depth = nearZ / viewZ, and REBLUR's default (A, B, C) of (3, 0.1, 20).
+        constants.SetNearZ(g_Renderer.m_Scene.m_Camera.GetProjection().nearZ);
+        constants.SetReblurHitDistParams(Vector3{ 3.0f, 0.1f, 20.0f });
+
         commandList->writeBuffer(cb, &constants, sizeof(constants));
 
         // ── Pass 1: SHARC Update ─────────────────────────────────────────────
@@ -251,11 +269,8 @@ public:
         // resulting indirect radiance to g_RG_SHARCIndirect for compositing
         // in DeferredLighting.
         //
-        // In combined mode (RESTIR_GI_SHARC) the query happens inside
-        // ShadeSecondarySurfaces instead — skip this standalone pass.
-        const bool bCombinedMode = (g_Renderer.m_IndirectLightingTechnique ==
-            srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_RESTIR_GI_SHARC);
-        if (!bCombinedMode)
+        // Runs in both SHARC modes: the write is a per-pixel image, which is what lets DeferredLighting
+        // apply AO at full resolution instead of inside the low-frequency cache signal.
         {
             // The Resolve pass left the resolved buffer in UAV state; the Query
             // pass reads it as an SRV.  Obtain it with Read access so the
@@ -269,8 +284,6 @@ public:
             inputs.SetConst(cb);
             inputs.SetDepth(depth);
             inputs.SetNormals(normals);
-            inputs.SetAlbedo(albedo);
-            inputs.SetORM(orm);
             inputs.SetHashEntries(hashEntriesSRV);
             inputs.SetResolved(resolvedSRV);
             inputs.SetAccumulation(accumBuffer);

@@ -11,7 +11,8 @@ extern RGTextureHandle g_RG_GBufferEmissive;
 extern RGTextureHandle g_RG_GBufferMotionVectors;
 extern RGTextureHandle g_RG_HDRColor;
 extern RGTextureHandle g_RG_RTXDIDIComposited;   // CompositingPass output — final DI + emissive composite
-extern RGTextureHandle g_RG_SHARCIndirect;       // SHARCQuery output — screen-space indirect radiance
+extern RGTextureHandle g_RG_SHARCIndirect;       // SHARCQuery output — packed demodulated indirect radiance
+extern RGTextureHandle g_RG_SHARCIndirectDenoised; // the same image after the SHARC NRD instance
 extern RGTextureHandle g_RG_RTAOOutput;          // RTAO denoised AO, read by the indirect paths
 extern RGTextureHandle g_RG_RTAODebug;           // RTAO panel sub-view, read by DEBUG_MODE_RTAO
 
@@ -36,11 +37,10 @@ public:
         if (g_Renderer.IsReSTIRDIUsed())
             renderGraph.ReadTexture(g_RG_RTXDIDIComposited);
 
-        if (g_Renderer.m_IndirectLightingTechnique == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC &&
-            g_Renderer.IsSHARCUsed())
-            renderGraph.ReadTexture(g_RG_SHARCIndirect);
+        if (g_Renderer.IsSHARCUsed())
+            renderGraph.ReadTexture(g_Renderer.IsSHARCIndirectDenoised() ? g_RG_SHARCIndirectDenoised : g_RG_SHARCIndirect);
 
-        if (g_Renderer.IsRTAOUsed())
+        if (g_Renderer.IsAOUsed())
             renderGraph.ReadTexture(g_RG_RTAOOutput);
 
         if (Config::Get().m_DebugMode == static_cast<int>(srrhi::CommonConsts::DEBUG_MODE_RTAO) &&
@@ -84,7 +84,8 @@ public:
         dcb.SetUseReSTIRDI(g_Renderer.IsReSTIRDIUsed() ? 1u : 0u);
         dcb.SetUseReSTIRDIDenoised(0u); // compositing is done by CompositingPass
         dcb.SetIndirectLightingMode(g_Renderer.m_IndirectLightingTechnique);
-        dcb.SetUseRTAO(g_Renderer.IsRTAOUsed() ? 1u : 0u);
+        dcb.SetUseRTAO(g_Renderer.IsAOUsed() ? 1u : 0u);
+        dcb.SetAOStrength(Config::Get().m_AOStrength);
         commandList->writeBuffer(deferredCB, &dcb, sizeof(dcb), 0);
 
         // t8: RTXDI composited output (DI + emissive, already remodulated by CompositingPass)
@@ -92,14 +93,15 @@ public:
             ? renderGraph.GetTexture(g_RG_RTXDIDIComposited, RGResourceAccessMode::Read)
             : CommonResources::GetInstance().DefaultTextureBlack;
 
-        // t14: SHARC indirect radiance (written by SHARCQuery pass; black fallback when SHARC is inactive)
+        // t14: SHARC indirect radiance (the query's image, denoised when the denoiser ran; black fallback when
+        // SHARC is inactive). This is the whole indirect term in both SHARC modes.
         nvrhi::TextureHandle sharcIndirect =
-            (g_Renderer.m_IndirectLightingTechnique == srrhi::IndirectLightingMode::INDIRECT_LIGHTING_MODE_SHARC &&
-             g_Renderer.IsSHARCUsed())
-            ? renderGraph.GetTexture(g_RG_SHARCIndirect, RGResourceAccessMode::Read)
+            g_Renderer.IsSHARCUsed()
+            ? renderGraph.GetTexture(g_Renderer.IsSHARCIndirectDenoised() ? g_RG_SHARCIndirectDenoised : g_RG_SHARCIndirect,
+                                     RGResourceAccessMode::Read)
             : CommonResources::GetInstance().DefaultTextureBlack;
 
-        nvrhi::TextureHandle rtao = g_Renderer.IsRTAOUsed()
+        nvrhi::TextureHandle rtao = g_Renderer.IsAOUsed()
             ? renderGraph.GetTexture(g_RG_RTAOOutput, RGResourceAccessMode::Read)
             : CommonResources::GetInstance().DefaultTextureWhite;
 

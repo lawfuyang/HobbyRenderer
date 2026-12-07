@@ -232,7 +232,7 @@ public:
         // The TLAS is only consumed by ray tracing. With RTXDI, SHARC, RTAO and RT shadows all out of the
         // frame, the per-frame LOD patch and rebuild have no reader and are pure cost.
         if (!g_Renderer.IsRTShadowEnabled() && !g_Renderer.IsReSTIRDIUsed() && !g_Renderer.IsSHARCUsed() &&
-            !g_Renderer.IsRTAOUsed())
+            !g_Renderer.IsAOUsed())
             return false;
 
         return true;

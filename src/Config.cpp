@@ -162,8 +162,10 @@ void PrintHelp()
     SDL_Log("  --debug <n>                      Base pass debug view (0 none, 1 instances, 2 world normals, 3 albedo, 11-13 cluster views)");
     SDL_Log("  --no-rt-shadows                  Disable ray-traced sun shadows (isolates the draw path in an A/B)");
     SDL_Log("  --no-restir-di                   Disable ReSTIR DI, so the sun shadow is one hard ray per pixel");
-    SDL_Log("  --rtao                           Enable ray-traced ambient occlusion (off by default)");
-    SDL_Log("  --no-rtao                        Disable ray-traced ambient occlusion");
+    SDL_Log("  --ao <rtao|cortao|off>           Ambient-occlusion solution (default off)");
+    SDL_Log("  --ao-strength <f>                Occlusion multiplier: 0 off, 1 = the buffer, >1 exaggerated (default 1)");
+    SDL_Log("  --rtao                           Enable ray-traced ambient occlusion (the RTAO technique)");
+    SDL_Log("  --no-rtao, --no-ao               Disable ambient occlusion");
     SDL_Log("  --rtao-res <1|2|4>               RTAO resolution divisor: full, half or quarter (default 1)");
     SDL_Log("  --rtao-spp <n>                   Rays per AO pixel, 1..4 (default 1)");
     SDL_Log("  --rtao-ray-length <f>            Longest AO ray in world units (default 10)");
@@ -172,7 +174,12 @@ void PrintHelp()
     SDL_Log("  --rtao-quality <0|1>             Alpha-aware traversal: masked/blended geometry does not occlude (default 0)");
     SDL_Log("  --rtao-max-tspp <n>              Effective-sample cap of the temporal history (default 33)");
     SDL_Log("  --rtao-spatial-iterations <n>    A-trous filter iterations, 0..5 (default 3)");
-    SDL_Log("  --rtao-debug <n>                 RTAO debug view 0..9 (implies --rtao)");
+    SDL_Log("  --rtao-debug <n>                 AO debug view 0..9 (implies AO and Debug Mode 14)");
+    SDL_Log("  --cortao                         Enable CORTAO (screen-space circular occluders)");
+    SDL_Log("  --cortao-samples <4|8|16|32>     CORTAO samples per pixel (default 16)");
+    SDL_Log("  --cortao-radius <f>              CORTAO world-space occluder radius (default 1)");
+    SDL_Log("  --cortao-screen-radius <f>       CORTAO maximum screen radius as a fraction of height (default 0.2)");
+    SDL_Log("  --cortao-filter <0|1>            CORTAO sparse prefilter before TAA (default 1)");
     SDL_Log("  --no-auto-exposure               Fixed exposure (no adaptation history in an exactness A/B)");
     SDL_Log("  --cluster-freeze-culling         Freeze the camera used for cluster culling (A/B determinism)");
     SDL_Log("  --stream-budget <MiB>            VRAM budget for texture + cluster streaming (0 = the OS budget)");
@@ -210,7 +217,7 @@ void Config::SetRTAODebugView(int view)
     m_RTAODebugView = std::max(0, std::min(view, 9));
     if (m_RTAODebugView != 0)
     {
-        m_bEnableRTAO = true;
+        m_bEnableAO = true;
         m_DebugMode = srrhi::CommonConsts::DEBUG_MODE_RTAO;
     }
     else if (m_DebugMode == srrhi::CommonConsts::DEBUG_MODE_RTAO)
@@ -320,12 +327,71 @@ void Config::ParseCommandLine(int argc, char* argv[])
         }
         else if (args.Is("--rtao"))
         {
-            SetFlag(cfg.m_bEnableRTAO, true, "Ray-traced ambient occlusion enabled");
+            SetFlag(cfg.m_bEnableAO, true, "Ray-traced ambient occlusion enabled");
+            cfg.m_AOTechnique = AOTechnique::RTAO;
         }
-        else if (args.Is("--no-rtao"))
+        else if (args.Is("--no-rtao") || args.Is("--no-ao"))
         {
-            SetFlag(cfg.m_bEnableRTAO, false, "Ray-traced ambient occlusion disabled");
+            SetFlag(cfg.m_bEnableAO, false, "Ambient occlusion disabled");
             cfg.SetRTAODebugView(0);
+        }
+        else if (args.Is("--ao"))
+        {
+            const char* value = args.Value();
+            if (!value)
+                continue;
+
+            if (strcmp(value, "rtao") == 0)
+            {
+                cfg.m_AOTechnique = AOTechnique::RTAO;
+                cfg.m_bEnableAO = true;
+                SDL_Log("[Config] Ambient occlusion: RTAO");
+            }
+            else if (strcmp(value, "cortao") == 0)
+            {
+                cfg.m_AOTechnique = AOTechnique::CORTAO;
+                cfg.m_bEnableAO = true;
+                SDL_Log("[Config] Ambient occlusion: CORTAO");
+            }
+            else if (strcmp(value, "off") == 0)
+            {
+                cfg.m_bEnableAO = false;
+                cfg.SetRTAODebugView(0);
+                SDL_Log("[Config] Ambient occlusion: off");
+            }
+            else
+            {
+                SDL_Log("[Config] --ao accepts rtao, cortao or off; keeping the current selection");
+            }
+        }
+        else if (args.Is("--ao-strength"))
+        {
+            float strength = cfg.m_AOStrength;
+            if (ReadFloat(args, strength, "AO strength"))
+                cfg.m_AOStrength = std::clamp(strength, 0.0f, 4.0f);
+        }
+        else if (args.Is("--cortao"))
+        {
+            SetFlag(cfg.m_bEnableAO, true, "CORTAO enabled");
+            cfg.m_AOTechnique = AOTechnique::CORTAO;
+        }
+        else if (args.Is("--cortao-samples"))
+        {
+            int samples = cfg.m_CortaoSamples;
+            if (ReadInt(args, samples, "CORTAO samples per pixel"))
+                cfg.m_CortaoSamples = (samples == 4 || samples == 8 || samples == 16 || samples == 32) ? samples : 16;
+        }
+        else if (args.Is("--cortao-radius"))
+        {
+            ReadFloat(args, cfg.m_CortaoRadius, "CORTAO world-space radius");
+        }
+        else if (args.Is("--cortao-screen-radius"))
+        {
+            ReadFloat(args, cfg.m_CortaoScreenRadiusRatio, "CORTAO screen-radius ratio");
+        }
+        else if (args.Is("--cortao-filter"))
+        {
+            ReadBool(args, cfg.m_bCortaoFilter, "CORTAO prefilter");
         }
         else if (args.Is("--rtao-res"))
         {

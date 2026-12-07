@@ -1685,6 +1685,9 @@ void Renderer::ScheduleAndRunAllRenderers()
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("TLASRenderer"));
         // After the TLAS is current, and before SHARC and the deferred pass that multiply AO into the indirect light.
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("RTAORenderer"));
+        // Both AO solutions write the same attachment; each gates itself on the selected technique, and RTAO
+        // runs first so its debug-handle invalidation happens before CORTAO may declare it.
+        m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("CortaoRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("SHARCRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("RTXDIRenderer"));
         m_RenderGraph.ScheduleRenderer(RendererRegistry::GetRenderer("DeferredRenderer"));
@@ -1726,6 +1729,7 @@ void Renderer::ScheduleDebugView()
     schedule("TLASRenderer");
     // The RTAO views need geometry and a current TLAS, so the pass goes here and gates itself on its own view.
     schedule("RTAORenderer");
+    schedule("CortaoRenderer");
     schedule("RTXDIRenderer");
 
     // Resolve the inspected property from the G-buffer and tonemap it, with TAA and bloom out of the way.

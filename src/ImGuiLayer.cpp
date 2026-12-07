@@ -211,46 +211,116 @@ void ImGuiLayer::UpdateFrame()
                 ImGui::TreePop();
             }
 
-            // ── Ray-traced Ambient Occlusion ─────────────────────────────────
+            // ── Ambient Occlusion ────────────────────────────────────────────
             // AO scales indirect diffuse only, so its controls sit with the technique that produces it.
-            if (ImGui::TreeNode("RTAO"))
+            if (ImGui::TreeNode("Ambient Occlusion"))
             {
-                bool bEnableRTAO = Config::Get().m_bEnableRTAO;
-                if (ImGui::Checkbox("Enable RTAO", &bEnableRTAO))
-                    Config::Get().SetRTAOEnabled(bEnableRTAO);
+                bool bEnableAO = Config::Get().m_bEnableAO;
+                if (ImGui::Checkbox("Enable AO", &bEnableAO))
+                    Config::Get().SetAOEnabled(bEnableAO);
 
-                // The shader divides the pixel extent by the scale, so the row carries the divisor beside the name.
-                static const char* kRTAOResolutionNames[] = { "Full", "Half", "Quarter" };
-                static const int kRTAOResolutionScales[] = { 1, 2, 4 };
-                int resolutionIndex = 0;
-                for (int i = 0; i < IM_ARRAYSIZE(kRTAOResolutionNames); ++i)
+                // A row index is not the enum value, so the combo carries the values beside the names.
+                static const AOTechnique kAOTechniques[] = { AOTechnique::RTAO, AOTechnique::CORTAO };
+                static const char* kAOTechniqueNames[] = { "RTAO", "CORTAO" };
+                int technique = 0;
+                for (int i = 0; i < IM_ARRAYSIZE(kAOTechniques); ++i)
                 {
-                    if (kRTAOResolutionScales[i] == Config::Get().m_RTAOResScale)
-                        resolutionIndex = i;
+                    if (kAOTechniques[i] == Config::Get().m_AOTechnique)
+                        technique = i;
                 }
-                if (ImGui::Combo("Resolution", &resolutionIndex, kRTAOResolutionNames, IM_ARRAYSIZE(kRTAOResolutionNames)))
+                if (ImGui::Combo("Technique", &technique, kAOTechniqueNames, IM_ARRAYSIZE(kAOTechniqueNames)))
                 {
-                    Config::Get().m_RTAOResScale = kRTAOResolutionScales[resolutionIndex];
+                    Config::Get().m_AOTechnique = kAOTechniques[technique];
                 }
-
-                ImGui::SliderInt("Rays per pixel", &Config::Get().m_RTAOSpp, 1, 4);
-                ImGui::Checkbox("Checkerboard", &Config::Get().m_bRTAOCheckerboard);
-                ImGui::Checkbox("Alpha-aware rays", &Config::Get().m_bRTAOQuality);
-                ImGui::SliderFloat("Ray length", &Config::Get().m_RTAORayLength, 1.0f, 100.0f, "%.1f");
-
-                ImGui::Checkbox("Denoise", &Config::Get().m_bRTAODenoise);
-                ImGui::SliderInt("Max history", &Config::Get().m_RTAOMaxTspp, 1, 100);
-                ImGui::SliderInt("Spatial iterations", &Config::Get().m_RTAOSpatialIterations, 0, 5);
-
-                static const char* kRTAODebugViews[] = {
-                    "Off", "Denoised AO", "Raw AO", "Hit distance", "History length",
-                    "Variance", "Normal", "Reprojection", "Occlusion", "A/B"
-                };
-                if (ImGui::Combo("Debug view", &Config::Get().m_RTAODebugView, kRTAODebugViews, IM_ARRAYSIZE(kRTAODebugViews)))
+                if (ImGui::IsItemHovered())
                 {
-                    // Same rule the command line uses: a sub-view drives the pass and the global debug view.
-                    Config::Get().SetRTAODebugView(Config::Get().m_RTAODebugView);
+                    ImGui::SetTooltip("RTAO: inline ray queries against the TLAS, temporally denoised.\n"
+                        "CORTAO: screen-space circular occluders, no TLAS, filtered by TAA.");
                 }
+
+                ImGui::BeginDisabled(!bEnableAO);
+
+                // Shared by both techniques: the attachment is the same and so is where it is applied.
+                // 1 is the buffer as computed; above it exaggerates the occlusion.
+                ImGui::SliderFloat("Strength", &Config::Get().m_AOStrength, 0.0f, 4.0f);
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("Multiple of the AO buffer's own occlusion.\n"
+                        "0 leaves indirect untouched, 1 is the buffer as computed, 2 doubles the darkening.");
+                }
+
+                if (Config::Get().m_AOTechnique == AOTechnique::RTAO)
+                {
+                    // The shader divides the pixel extent by the scale, so the row carries the divisor beside the name.
+                    static const char* kRTAOResolutionNames[] = { "Full", "Half", "Quarter" };
+                    static const int kRTAOResolutionScales[] = { 1, 2, 4 };
+                    int resolutionIndex = 0;
+                    for (int i = 0; i < IM_ARRAYSIZE(kRTAOResolutionNames); ++i)
+                    {
+                        if (kRTAOResolutionScales[i] == Config::Get().m_RTAOResScale)
+                            resolutionIndex = i;
+                    }
+                    if (ImGui::Combo("Resolution", &resolutionIndex, kRTAOResolutionNames, IM_ARRAYSIZE(kRTAOResolutionNames)))
+                    {
+                        Config::Get().m_RTAOResScale = kRTAOResolutionScales[resolutionIndex];
+                    }
+
+                    ImGui::SliderInt("Rays per pixel", &Config::Get().m_RTAOSpp, 1, 4);
+                    ImGui::Checkbox("Checkerboard", &Config::Get().m_bRTAOCheckerboard);
+                    ImGui::Checkbox("Alpha-aware rays", &Config::Get().m_bRTAOQuality);
+                    ImGui::SliderFloat("Ray length", &Config::Get().m_RTAORayLength, 1.0f, 100.0f, "%.1f");
+
+                    ImGui::Checkbox("Denoise", &Config::Get().m_bRTAODenoise);
+                    ImGui::SliderInt("Max history", &Config::Get().m_RTAOMaxTspp, 1, 100);
+                    ImGui::SliderInt("Spatial iterations", &Config::Get().m_RTAOSpatialIterations, 0, 5);
+
+                    static const char* kRTAODebugViews[] = {
+                        "Off", "Denoised AO", "Raw AO", "Hit distance", "History length",
+                        "Variance", "Normal", "Reprojection", "Occlusion", "A/B"
+                    };
+                    if (ImGui::Combo("Debug view", &Config::Get().m_RTAODebugView, kRTAODebugViews, IM_ARRAYSIZE(kRTAODebugViews)))
+                    {
+                        // Same rule the command line uses: a sub-view drives the pass and the global debug view.
+                        Config::Get().SetRTAODebugView(Config::Get().m_RTAODebugView);
+                    }
+                }
+                else
+                {
+                    static const char* kCortaoSampleNames[] = { "4", "8", "16", "32" };
+                    static const int kCortaoSampleValues[] = { 4, 8, 16, 32 };
+                    int sampleIndex = 2;
+                    for (int i = 0; i < IM_ARRAYSIZE(kCortaoSampleNames); ++i)
+                    {
+                        if (kCortaoSampleValues[i] == Config::Get().m_CortaoSamples)
+                            sampleIndex = i;
+                    }
+                    if (ImGui::Combo("Samples", &sampleIndex, kCortaoSampleNames, IM_ARRAYSIZE(kCortaoSampleNames)))
+                    {
+                        Config::Get().m_CortaoSamples = kCortaoSampleValues[sampleIndex];
+                    }
+                    if (ImGui::IsItemHovered())
+                    {
+                        ImGui::SetTooltip("Samples per pixel per frame; the primary quality/performance trade-off.\n"
+                            "TAA accumulates the rest.");
+                    }
+
+                    ImGui::SliderFloat("Radius", &Config::Get().m_CortaoRadius, 0.05f, 10.0f, "%.2f world");
+                    ImGui::SliderFloat("Max screen radius", &Config::Get().m_CortaoScreenRadiusRatio, 0.05f, 0.5f, "%.2f x height");
+                    ImGui::Checkbox("Prefilter", &Config::Get().m_bCortaoFilter);
+                    if (ImGui::IsItemHovered())
+                    {
+                        ImGui::SetTooltip("Sparse bilateral prefilter before TAA. Off shows the raw estimate.");
+                    }
+
+                    static const char* kCortaoDebugViews[] = { "Off", "Final AO", "Raw AO" };
+                    int debugView = std::min(Config::Get().m_RTAODebugView, 2);
+                    if (ImGui::Combo("Debug view", &debugView, kCortaoDebugViews, IM_ARRAYSIZE(kCortaoDebugViews)))
+                    {
+                        Config::Get().SetRTAODebugView(debugView);
+                    }
+                }
+
+                ImGui::EndDisabled();
 
                 ImGui::TreePop();
             }

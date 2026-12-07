@@ -162,6 +162,10 @@ cbuffer ResamplingConstants
     uint  visualizeRegirCells;
     uint2 environmentPdfTextureSize;
     uint2 localLightPdfTextureSize;
+
+    // How strongly the AO attachment attenuates indirect light (0 = untouched, 1 = as computed). Shared with
+    // the deferred compose pass; pure ReSTIR GI is the consumer here.
+    float aoStrength;
 };
 
 // ---------------------------------------------------------------------------

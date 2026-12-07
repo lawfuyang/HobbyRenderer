@@ -1,0 +1,104 @@
+// CORTAO resource declarations: one srinput per pass plus the debug resolve.
+// srrhi generates src/shaders/srrhi/{cpp,hlsl}/Cortao.{h,hlsli} from this file.
+//
+// The cbuffers below are the constant-buffer layouts of the vendored CORTAO headers
+// (src/shaders/CORTAO/*.h). Field names and order match the reference parameter structs; every
+// pass appends the world->view matrix it needs to turn the G-buffer's world-space normal into the
+// mirrored right-handed view space CORTAO works in (see docs/cortao-implementation-plan.md §3.1).
+
+#include "Common.sr"
+
+// ---- Prepass -------------------------------------------------------------------
+cbuffer CortaoPrepassParams
+{
+    uint  packedResolution;
+    float depthScale;
+    float depthOffset;
+    uint  randomSeed;
+    uint  mipCount;
+    uint  padding0;
+    uint  padding1;
+    uint  padding2;
+    float4x4 worldToView;
+};
+
+srinput CortaoPrepassInputs
+{
+    CortaoPrepassParams m_Const;
+
+    Texture2D<float>  m_Depth;
+    Texture2D<float2> m_Normals;
+
+    // The packed buffer is bound once per mip: a UAV covers exactly one mip level.
+    RWTexture2D<uint> m_PackedMip0;
+    RWTexture2D<uint> m_PackedMip1;
+    RWTexture2D<uint> m_PackedMip2;
+    RWTexture2D<uint> m_PackedMip3;
+    RWTexture2D<uint> m_PackedMip4;
+    RWTexture2D<uint> m_PackedMip5;
+    RWTexture2D<uint> m_PackedMip6;
+    RWTexture2D<uint> m_PackedMip7;
+};
+
+// ---- Main pass -----------------------------------------------------------------
+cbuffer CortaoMainPassParams
+{
+    uint  packedResolution;
+    uint  randomSeed;
+    float normalBias;
+    float radius;
+    float4 unprojectParams;
+    float4 projectionParams;
+    float maxApparentCircleRadiusCoefficient;
+    float mipBias;
+    float inverseMaxSlopeCompensation;
+    float backfaceThreshold;
+    float backfaceBoost;
+    uint  padding0;
+    uint  padding1;
+    uint  padding2;
+    float4x4 worldToView;
+};
+
+srinput CortaoMainPassInputs
+{
+    CortaoMainPassParams m_Const;
+
+    Texture2D<uint>   m_PackedData;
+    Texture2D<float2> m_Normals;
+    Texture3D<uint>   m_OccluderLookup;
+
+    // Point with a black border: an out-of-bounds packed sample decodes to depth 0, which the
+    // algorithm culls as sky. Point+clamp for the 3D lookup table.
+    SamplerState m_BorderSampler;
+    SamplerState m_ClampSampler;
+
+    RWTexture2D<float> m_Output;
+};
+
+// ---- Filter pass ---------------------------------------------------------------
+cbuffer CortaoFilterPassParams
+{
+    uint  packedResolution;
+    float depthSensitivity;
+    float normalSensitivity;
+    uint  padding0;
+};
+
+srinput CortaoFilterPassInputs
+{
+    CortaoFilterPassParams m_Const;
+
+    Texture2D<uint>  m_PackedData;
+    Texture2D<float> m_SSAO;
+    SamplerState     m_BorderSampler;
+
+    RWTexture2D<float> m_FilterOutput;
+};
+
+// ---- Debug resolve -------------------------------------------------------------
+srinput CortaoDebugInputs
+{
+    Texture2D<float>    m_AO;
+    RWTexture2D<float4> m_DebugOutput;
+};

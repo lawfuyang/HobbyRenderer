@@ -34,6 +34,8 @@ extern RGTextureHandle g_RG_RTAOOutput;
 extern RGBufferHandle g_RG_SHARCHashEntries;
 extern RGBufferHandle g_RG_SHARCResolved;
 extern RGBufferHandle g_RG_SHARCAccumulation;
+extern RGTextureHandle g_RG_SHARCIndirect;
+extern RGTextureHandle g_RG_SHARCIndirectDenoised;
 
 // ============================================================================
 
@@ -841,6 +843,9 @@ public:
     bool                                    m_bFlushNrdHistory = true;
 
     std::unique_ptr<NrdIntegration> m_NrdIntegration;
+    // Denoiser for the full-resolution SHARC indirect (see Initialize).
+    std::unique_ptr<NrdIntegration> m_SharcNrdIntegration;
+    nrd::ReblurSettings m_SharcReblurSettings;
     nrd::ReblurSettings m_NRDReblurSettings;
 
     void CreateRTXDIContext()
@@ -927,11 +932,22 @@ public:
         m_NrdIntegration = std::make_unique<NrdIntegration>(nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR);
         m_NrdIntegration->Initialize();
 
+        // The SHARC indirect is a separate full-resolution image composed by DeferredLighting, so it needs
+        // its own denoiser: one instance denoises one signal, and sharing NRD's diffuse channel with the DI
+        // would put the indirect back where it cannot be modulated per pixel.
+        m_SharcNrdIntegration = std::make_unique<NrdIntegration>(nrd::Denoiser::REBLUR_DIFFUSE);
+        m_SharcNrdIntegration->Initialize();
+
         m_NRDReblurSettings.enableAntiFirefly = true;
         // Reconstruct the hit distance of pixels whose rays missed from the 3×3 neighbourhood, which
         // is what the FullSample does (SetDefaultDenoiserSettings). Without it the blur radius is
         // limited by missing hit distances, so REBLUR both blurs more and still leaves noise.
         m_NRDReblurSettings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
+
+        m_SharcReblurSettings.enableAntiFirefly = true;
+        // The SHARC image is full resolution and never checkerboarded, so this instance keeps
+        // checkerboardMode OFF (the DI instance sets it per frame).
+        m_SharcReblurSettings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
     }
 
     void PostSceneLoad() override
@@ -1170,6 +1186,8 @@ public:
         if (g_Renderer.m_EnableReSTIRDenoising)
         {
             m_NrdIntegration->Setup(renderGraph, width, height);
+            if (g_Renderer.IsSHARCIndirectDenoised())
+                m_SharcNrdIntegration->Setup(renderGraph, width, height);
 
             auto makeHDR = [&](const char* name, RGTextureHandle& h)
             {
@@ -1187,6 +1205,14 @@ public:
             makeHDR("RTXDIRawSpecularOutput", m_RG_RawSpecularOutput);
             makeHDR("RTXDIDiffuseOutput", g_RG_RTXDIDiffuseOutput);
             makeHDR("RTXDISpecularOutput", g_RG_RTXDISpecularOutput);
+
+            // Denoised SHARC indirect. SHARCRenderer owns both handles (the raw image is its query
+            // output); this renderer only writes the denoised one.
+            if (g_Renderer.IsSHARCIndirectDenoised())
+            {
+                renderGraph.ReadTexture(g_RG_SHARCIndirect);
+                renderGraph.WriteTexture(g_RG_SHARCIndirectDenoised);
+            }
 
             if (g_DebugVisualizeGIEmission)
             {
@@ -1400,7 +1426,7 @@ public:
         renderGraph.ReadTexture(g_RG_GBufferORM);
         renderGraph.ReadTexture(g_RG_GBufferMotionVectors);
         renderGraph.ReadTexture(g_RG_GBufferEmissive);
-        if (g_Renderer.IsRTAOUsed())
+        if (g_Renderer.IsAOUsed())
             renderGraph.ReadTexture(g_RG_RTAOOutput);
         // ------------------------------------------------------------------
         // FullSample per-frame resources
@@ -1550,16 +1576,6 @@ public:
             bd.m_NvrhiDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
             bd.m_NvrhiDesc.debugName    = "RTXDI_GIReservoirBuffer";
             renderGraph.DeclarePersistentBuffer(bd, m_RG_GIReservoirBuffer);
-        }
-        if (bCombinedMode)
-        {
-            // The SHARC cache is updated in place by this pass's SharcIndirectUpdate, so it is both read and written.
-            renderGraph.ReadBuffer(g_RG_SHARCHashEntries);
-            renderGraph.ReadBuffer(g_RG_SHARCResolved);
-            renderGraph.ReadBuffer(g_RG_SHARCAccumulation);
-            renderGraph.WriteBuffer(g_RG_SHARCHashEntries);
-            renderGraph.WriteBuffer(g_RG_SHARCResolved);
-            renderGraph.WriteBuffer(g_RG_SHARCAccumulation);
         }
 
         // What the passes inside this renderer consume as inputs after writing it earlier in the frame: the
@@ -1776,11 +1792,11 @@ public:
             restirDI.spatialResamplingParams      = m_Context->GetSpatialResamplingParameters();
             restirDI.shadingParams                = m_Context->GetShadingParameters();
 
-            // When NRD denoising is active, DI ShadeSamples is the last NRD-packing pass
-            // only when GI is disabled. When GI is enabled, GI FinalShading (isLastPass=true)
-            // is the NRD-packing pass for the combined DI+GI signal.
+            // DI ShadeSamples is the last pass that writes the NRD diffuse signal unless the pure GI
+            // pipeline appends to it afterwards. In the combined mode the SHARC indirect is composed at
+            // full resolution in DeferredLighting instead, so ShadeSamples packs there too.
             restirDI.shadingParams.enableDenoiserInputPacking =
-                (g_Renderer.m_EnableReSTIRDenoising && (!bDoReSTIRGI)) ? 1u : 0u;
+                (g_Renderer.m_EnableReSTIRDenoising && (!bDoReSTIRGI || bCombinedMode)) ? 1u : 0u;
 
             g_Const.SetRestirDI(restirDI);
         }
@@ -1797,6 +1813,7 @@ public:
         g_Const.SetDebugVisualizeGIEmission(static_cast<uint32_t>(g_DebugVisualizeGIEmission));
         g_ReGIR_VisualizeRegirCells = (g_Renderer.GetDebugView() == static_cast<uint32_t>(srrhi::CommonConsts::DEBUG_MODE_REGIR_CELLS));
         g_Const.SetVisualizeRegirCells(g_ReGIR_VisualizeRegirCells ? 1u : 0u);
+        g_Const.SetAoStrength(Config::Get().m_AOStrength);
 
         // ---- ReSTIR GI parameters ----
         if (m_ReSTIRGIContext)
@@ -2057,31 +2074,20 @@ public:
             : cr.DummyUAVTexture;
         resamplingInputs.SetGIDebugEmission(giDebugEmissionTex, 0);
 
-        nvrhi::TextureHandle rtaoTexture = g_Renderer.IsRTAOUsed()
+        nvrhi::TextureHandle rtaoTexture = g_Renderer.IsAOUsed()
             ? renderGraph.GetTexture(g_RG_RTAOOutput, RGResourceAccessMode::Read)
             : CommonResources::GetInstance().DefaultTextureWhite;
         resamplingInputs.SetRTAO(rtaoTexture);
 
-        // ---- SHARC cache buffers for combined mode ----
-        // In combined mode (RESTIR_GI_SHARC), the SHARC Resolve pass has already
-        // run and left the resolved buffer in UAV state.  Obtain them with Read
-        // access so the render-graph inserts the UAV→SRV barrier automatically.
-        // In non-combined modes, bind dummy UAV buffers to keep the binding set stable.
+        // ---- SHARC cache buffers ----
+        // No RTXDI pass queries the cache: SHARCRenderer's full-resolution query writes the indirect image
+        // and DeferredLighting composes it. The slots remain declared by the shared binding set, so they
+        // hold dummies. SHARC's elements are 8 bytes (a hash entry) and 16 bytes (the packed and
+        // accumulated pairs); the placeholders match what ResamplingPassInputs declares for each slot.
         {
-            if (bCombinedMode)
-            {
-                resamplingInputs.SetSHARCHashEntries (renderGraph.GetBuffer(g_RG_SHARCHashEntries,   RGResourceAccessMode::Read));
-                resamplingInputs.SetSHARCResolved    (renderGraph.GetBuffer(g_RG_SHARCResolved,      RGResourceAccessMode::Read));
-                resamplingInputs.SetSHARCAccumulation(renderGraph.GetBuffer(g_RG_SHARCAccumulation,  RGResourceAccessMode::Read));
-            }
-            else
-            {
-                // SHARC's elements are 8 bytes (a hash entry) and 16 bytes (the packed/accumulated pairs); the
-                // placeholders have to match what ResamplingPassInputs declares for each slot.
-                resamplingInputs.SetSHARCHashEntries (cr.GetDummyStructuredUAV(sizeof(uint64_t)));
-                resamplingInputs.SetSHARCResolved    (cr.GetDummyStructuredUAV(16u));
-                resamplingInputs.SetSHARCAccumulation(cr.GetDummyStructuredUAV(16u));
-            }
+            resamplingInputs.SetSHARCHashEntries (cr.GetDummyStructuredUAV(sizeof(uint64_t)));
+            resamplingInputs.SetSHARCResolved    (cr.GetDummyStructuredUAV(16u));
+            resamplingInputs.SetSHARCAccumulation(cr.GetDummyStructuredUAV(16u));
         }
 
         const nvrhi::BindingSetDesc bset = Renderer::CreateBindingSetDesc(resamplingInputs);
@@ -2494,31 +2500,12 @@ public:
         // ------------------------------------------------------------------
         if (bDoReSTIRGI)
         {
-            if (bCombinedMode)
+            // In the combined mode the indirect term comes from the full-resolution SHARC query that
+            // SHARCRenderer runs (DeferredLighting composes it with AO), so the RTXDI chain contributes
+            // only the direct term above.
+            if (!bCombinedMode)
             {
-                // ---- Combined mode: SHARC cache query replaces the full GI pipeline ----
-                // SHARC Update + Resolve already ran in SHARCRenderer (before RTXDIRenderer).
-                // This single pass traces a diffuse walk, queries the resolved cache, and
-                // writes demodulated diffuse into u_DiffuseLighting (additive with DI).
-                // NRD then denoises the combined DI + SHARC diffuse signal.
-                // BrdfRayTracing, ShadeSecondarySurfaces, GI resampling, and FinalShading
-                // are all skipped — SHARC provides the indirect GI contribution.
-                PROFILE_SCOPED("GI SharcIndirectQuery (combined mode)");
-                g_Renderer.AddComputePass({
-                    .commandList    = commandList,
-                    .shaderID       = ShaderID::RTXDI_LIGHTINGPASSES_SHARCINDIRECTQUERY_SHARCINDIRECTQUERY_CSMAIN,
-                    .bindingSetDesc = bset,
-                    .bIncludeBindlessResources = true,
-                    .dispatchParams = {
-                        .x = DivideAndRoundUp(dispatchWidth,  srrhi::RTXDIConstants::RTXDI_SCREEN_SPACE_GROUP_SIZE),
-                        .y = DivideAndRoundUp(height, srrhi::RTXDIConstants::RTXDI_SCREEN_SPACE_GROUP_SIZE),
-                        .z = 1u
-                    }
-                });
-            }
-            else
-            {
-                // ---- Pure ReSTIR GI mode: full pipeline (UNCHANGED) ----
+                // ---- Pure ReSTIR GI mode: full pipeline ----
 
                 // 1. BrdfRayTracing — traces BRDF rays and fills the secondary GBuffer
                 {
@@ -2610,7 +2597,7 @@ public:
                         }
                         });
                 }
-            } // end else (pure ReSTIR GI)
+            } // end if (!bCombinedMode) — pure ReSTIR GI
         } // end if (bDoReSTIRGI)
 
         // ------------------------------------------------------------------
@@ -2646,6 +2633,30 @@ public:
                 denoisedSpecularTex,    // OUT_SPEC_RADIANCE_HITDIST
                 commonSettings,
                 &m_NRDReblurSettings);
+
+            // ------------------------------------------------------------------
+            // SHARC indirect denoising
+            // The query writes the full-resolution indirect image that DeferredLighting composites with
+            // the ambient occlusion. Denoising it here is what keeps that composite as quiet as the direct
+            // signal; the AO is applied afterwards, per pixel, so none of this filtering touches it.
+            // ------------------------------------------------------------------
+            if (g_Renderer.IsSHARCIndirectDenoised())
+            {
+                PROFILE_SCOPED("SHARC indirect denoise");
+                m_SharcNrdIntegration->RunDenoiserPasses(
+                    commandList,
+                    renderGraph,
+                    denoiserNRTex,      // IN_NORMAL_ROUGHNESS
+                    ormTex,             // roughness source fallback
+                    renderGraph.GetTexture(g_RG_SHARCIndirect,         RGResourceAccessMode::Read),
+                    cr.DummyUAVTexture, // no specular signal to denoise
+                    linearDepthTex,     // IN_VIEWZ
+                    motionTex,          // IN_MV
+                    renderGraph.GetTexture(g_RG_SHARCIndirectDenoised, RGResourceAccessMode::Write),
+                    cr.DummyUAVTexture,
+                    commonSettings,
+                    &m_SharcReblurSettings);
+            }
         }
 
         // ------------------------------------------------------------------
