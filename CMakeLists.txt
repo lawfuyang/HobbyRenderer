@@ -71,11 +71,12 @@ function(download_library LIB_NAME LIB_VERSION DOWNLOAD_URL LIB_PATTERN)
         # Extraction restores the timestamps stored in the archive, which are older than the objects built
         # from the previous version. MSBuild's dependency tracking is mtime based, so it would consider
         # those objects up to date and keep compiling against the old headers (e.g. an updated Agility SDK
-        # still exporting the previous D3D12_SDK_VERSION).
+        # still exporting the previous D3D12_SDK_VERSION). file(TOUCH) takes one path per argument, so the
+        # list is walked rather than passed as a single quoted string.
         file(GLOB_RECURSE LIB_EXTRACTED FILES LIST_DIRECTORIES false "${LIB_INSTALL_DIR}/*")
-        if(LIB_EXTRACTED)
-            file(TOUCH "${LIB_EXTRACTED}")
-        endif()
+        foreach(LIB_EXTRACTED_FILE IN LISTS LIB_EXTRACTED)
+            file(TOUCH "${LIB_EXTRACTED_FILE}")
+        endforeach()
 
         # Delete the zip file
         file(REMOVE "${LIB_ZIP}")
@@ -167,6 +168,17 @@ download_library("cgltf" "v${CGLTF_VERSION}" "${CGLTF_URL}" "cgltf-*")
 set(CGLTF_INSTALL_DIR "${CMAKE_SOURCE_DIR}/external/cgltf")
 set(CGLTF_SUBDIR "cgltf-${CGLTF_VERSION}")
 set(CGLTF_SRC_DIR "${CGLTF_INSTALL_DIR}/${CGLTF_SUBDIR}")
+
+# ---------------------------------------------------------------------------
+# CORTAO (circular occluder ambient occlusion)
+# Reference shader headers and the pre-generated occluder lookup tables. The repository publishes no
+# release archives, so the commit this integration was tested against is pinned; GitHub names the
+# extracted folder CORTAO-<commit>.
+# ---------------------------------------------------------------------------
+set(CORTAO_VERSION "420b168d88dd6f9276077ba62f3711cac9d7b46c")
+set(CORTAO_URL "https://github.com/theagentd/CORTAO/archive/${CORTAO_VERSION}.zip")
+download_library("CORTAO" "${CORTAO_VERSION}" "${CORTAO_URL}" "CORTAO-*")
+set(CORTAO_SRC_DIR "${CMAKE_SOURCE_DIR}/external/CORTAO/CORTAO-${CORTAO_VERSION}")
 
 # ----------------------------------------------------------------------------
 # DirectX Shader Compiler (DXC) - downloaded into external/dxc
@@ -422,6 +434,15 @@ list(REMOVE_ITEM SOURCES "${APP_MAIN}")
 
 add_executable(${PROJECT_NAME} WIN32 ${APP_MAIN} ${SOURCES} ${IMGUI_SOURCES})
 
+# CORTAO's pre-generated occluder lookup table. The renderer opens it next to the executable
+# (SDL_GetBasePath()/cortao/...), so it is staged rather than compiled in.
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/bin/cortao"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CORTAO_SRC_DIR}/tables/occluder/24x24x16x16_R16_UINT.bin"
+            "${CMAKE_SOURCE_DIR}/bin/cortao/24x24x16x16_R16_UINT.bin"
+    COMMENT "Staging CORTAO occluder lookup table")
+
 # Define Windows-specific macros to prevent min/max macro conflicts
 if(MSVC)
     target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -610,6 +631,7 @@ add_custom_target(build_shaders
             -X "-enable-16bit-types"
             -X "-Whlsl-2026-compat -Wno-hlsl-legacy-literal"
             --include "${CMAKE_SOURCE_DIR}/src/shaders"
+            --include "${CORTAO_SRC_DIR}/src/shaders"
             --include "${CMAKE_SOURCE_DIR}/external/rtxdi/Include"
             --include "${CMAKE_SOURCE_DIR}/external/nvrhi/include"
             --include "${CMAKE_SOURCE_DIR}/src/shaders/rtxdi/SharedShaderInclude"

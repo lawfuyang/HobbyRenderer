@@ -121,6 +121,7 @@ imgui.ini
 REFERENCES/
 external/sdl3
 external/cgltf
+external/CORTAO
 external/dxc
 external/agilitysdk
 external/NRD

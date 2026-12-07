@@ -37,6 +37,26 @@ float3 MatrixMultiply(float3 v, float3x3 m)
     return mul(v, m);
 }
 
+// Octahedral decode of the G-buffer's two-channel world normal. It is the same encoding as
+// DecodeNormal() in CommonLighting.hlsli, kept here so shaders that only include Common.hlsli can
+// decode it without pulling in the lighting headers.
+float3 DecodeOctNormal(float2 f)
+{
+    f = f * 2.0f - 1.0f;
+    float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0f, -t, t);
+    return normalize(n);
+}
+
+// The engine's view space is left-handed (+Z forward). Callers that expect a right-handed space
+// (screen-space AO, for example) get the mirrored normal, (x, y, -z), from this helper.
+float3 WorldToViewNormal(float3 worldNormal, float4x4 worldToView)
+{
+    float3 viewNormal = MatrixMultiply(worldNormal, (float3x3)worldToView);
+    return float3(viewNormal.x, viewNormal.y, -viewNormal.z);
+}
+
 float GetMaxScale(float4x4 m)
 {
     return max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));

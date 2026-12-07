@@ -89,6 +89,13 @@ void CommonResources::Initialize()
     }
     {
         nvrhi::SamplerDesc desc;
+        desc.setAllFilters(false);
+        desc.setAllAddressModes(nvrhi::SamplerAddressMode::Border);
+        desc.borderColor = nvrhi::Color(0.0f, 0.0f, 0.0f, 0.0f);
+        PointClampBorderBlack = createSampler("PointClampBorderBlack", desc);
+    }
+    {
+        nvrhi::SamplerDesc desc;
         desc.setAllFilters(false);  // point filtering
         desc.setAllAddressModes(nvrhi::SamplerAddressMode::ClampToEdge);
         desc.reductionType = nvrhi::SamplerReductionType::Maximum;
