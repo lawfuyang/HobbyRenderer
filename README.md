@@ -2,8 +2,9 @@
 
 A real-time renderer built in C++20 on Direct3D 12, with an NVIDIA RTX feature set: ReSTIR
 direct and indirect illumination, a spatial-hash radiance cache, NRD denoising, ray-traced shadows,
-opacity micromaps, GPU-driven cluster-LOD geometry with a visibility buffer, per-pixel linked-list
-order-independent transparency, and sampler-feedback virtual texturing.
+screen-space and ray-traced ambient occlusion, opacity micromaps, GPU-driven cluster-LOD geometry with a
+visibility buffer, per-pixel linked-list order-independent transparency, and sampler-feedback virtual
+texturing.
 
 <img width="1600" height="900" alt="screenshot" src="https://github.com/user-attachments/assets/241f11a4-709c-4598-a0d2-2364fb758e73" />
 <img width="1600" height="900" alt="screenshot" src="https://github.com/user-attachments/assets/d8f3c499-4f13-4549-8c5e-dd43b4b3b963" />
@@ -38,12 +39,26 @@ order-independent transparency, and sampler-feedback virtual texturing.
 - **Ray-traced ambient occlusion**: inline ray queries trace a cosine-weighted hemisphere into a scalar
   visibility term, then temporal reprojection, a variance estimate, a variance-guided temporal blend and an
   A-trous spatial filter, with a bilateral upsample for half/quarter resolution. AO scales the indirect
-  diffuse only — direct light and specular are untouched. **Ships off** (`--rtao` opts in): it costs a
-  full-resolution ray cast and filter chain (about 3 ms at 1080p in the Bistro capture) while the term it
-  attenuates is a small part of the lit frame, so the visible difference in the final image is marginal.
+  diffuse only — direct light and specular are untouched. **Ships off** (`--rtao` opts in, CORTAO is the
+  default): it costs a full-resolution ray cast and filter chain (about 3 ms at 1080p in the Bistro capture)
+  while the term it attenuates is a small part of the lit frame, so the visible difference in the final
+  image is marginal.
   The RTAO panel node and Debug Mode 14 expose every buffer (raw/denoised AO, hit distance, history length,
   variance, reprojection validity, occlusion and an A/B split), and the resolution, ray length, spp,
   checkerboard, alpha-aware traversal, history cap and spatial-iteration count are all live controls
+- **CORTAO (screen-space ambient occlusion)**: circular-occluder SSAO in three compute passes — a prepass
+  that packs linear depth and a 10-bit sphere-mapped normal into one `R32_UINT` mip chain, a golden-angle
+  main pass that resolves occluders through a `24×24×16` lookup table (`CORTAO_SAMPLE_COUNT` is a shader
+  permutation over 4, 8, 16 and 32), and a 5-tap symmetric bilateral filter. No TLAS and no ray queries, so
+  it works on scenes where ray tracing is disabled, and it writes the same AO attachment as RTAO — the
+  panel, Debug Mode 14 and every consumer are shared. **On by default**, at about 0.5 ms at 1080p with 16
+  samples against roughly 3 ms for the full RTAO chain; `--ao rtao|cortao|off` picks the technique and
+  `--cortao-radius` / `--cortao-screen-radius` set how far it looks
+- **AO application**: either technique attenuates indirect light only, and the occlusion is multiplied into
+  the full-resolution indirect image in the deferred compose, after that image is denoised — the indirect
+  has its own NRD `REBLUR_DIFFUSE` instance, so the filtering that cleans it cannot blur the AO detail.
+  The shared `Strength` slider (`--ao-strength`, 0..4, default 2) scales the occlusion: 0 leaves indirect
+  untouched, 1 is the buffer as computed, above 1 exaggerates it
 
 ### Geometry and acceleration structures
 - **GPU-driven geometry**: one mesh-shader workgroup per cluster, dispatched indirectly over the visible
@@ -229,6 +244,8 @@ Every switch is parsed in `src/Config.cpp`; the useful ones:
 | `--screenshot-frame <n>` | write `bin/screenshot.png` on frame n and exit |
 | `--enable-omm`, `--omm-max-level`, `--omm-target-edge`, `--omm-debug` | opacity micromaps |
 | `--rtao`, `--rtao-res <1\|2\|4>`, `--rtao-spp <1..4>`, `--rtao-debug <0..9>` | ray-traced ambient occlusion (off by default; see the RTAO panel and Debug Mode 14 for its buffers) |
+| `--ao rtao\|cortao\|off`, `--ao-strength <0..4>` | ambient-occlusion technique (default `cortao`) and how strongly it darkens indirect light (default 2) |
+| `--cortao`, `--cortao-samples <4\|8\|16\|32>`, `--cortao-radius <f>`, `--cortao-screen-radius <f>`, `--cortao-filter <0\|1>` | CORTAO quality, radius and prefilter |
 | `--cluster-debug <0\|1\|2\|4>` | cluster debug view: off, cluster ids, LOD ramp, traversal counters |
 | `--cluster-error <px>`, `--cluster-force-lod <n>`, `--cluster-max <n>` | cluster cut: pixel error, forced level, cluster cap |
 | `--cluster-no-culling`, `--cluster-two-pass <0\|1>`, `--cluster-discrete-lod <0\|1>` | cluster cut: isolation, second pass, discrete LOD |
