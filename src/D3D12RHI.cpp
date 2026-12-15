@@ -40,6 +40,19 @@ public:
 
     ~D3D12GraphicRHI() override { Shutdown(); }
 
+    void* CreateNativeD3D12Fence(uint64_t initialValue) override
+    {
+        ComPtr<ID3D12Fence> fence;
+        const HRESULT hr = m_Device->CreateFence(initialValue, D3D12_FENCE_FLAG_NONE,
+                                                 IID_PPV_ARGS(fence.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            SDL_Log("[D3D12RHI] CreateFence failed: 0x%08X", static_cast<uint32_t>(hr));
+            return nullptr;
+        }
+        return fence.Detach();
+    }
+
     void Initialize(SDL_Window* window) override
     {
         m_Window = window;

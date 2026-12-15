@@ -24,6 +24,17 @@ public:
 
     virtual ~GraphicRHI() = default;
 
+    // Native D3D12 device behind the nvrhi device. Borrowed; valid until the RHI shuts down.
+    void* GetNativeD3D12Device() const
+    {
+        if (!m_NvrhiDevice)
+            return nullptr;
+        return m_NvrhiDevice->getNativeObject(nvrhi::ObjectTypes::D3D12_Device).pointer;
+    }
+
+    // Creates a new ID3D12Fence reference (refcount 1). The caller owns it and releases it through COM.
+    virtual void* CreateNativeD3D12Fence(uint64_t initialValue) = 0;
+
     virtual void Initialize(SDL_Window* window) = 0;
     // Releases the device and every object the RHI owns. Called from ~D3D12GraphicRHI, i.e. when
     // Renderer's m_RHI is destroyed, so that the device outlives every subsystem holding nvrhi
