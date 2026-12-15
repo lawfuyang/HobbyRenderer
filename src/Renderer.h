@@ -365,8 +365,8 @@ public:
     uint32_t RegisterTextureUAV(nvrhi::TextureHandle texture) { return WriteBindlessItem(nvrhi::BindingSetItem::Texture_UAV(0, texture), "Texture_UAV"); }
     uint32_t RegisterStructuredBufferSRV(nvrhi::BufferHandle buffer) { return WriteBindlessItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, buffer), "StructuredBuffer_SRV"); }
     uint32_t RegisterSamplerFeedbackTexture(nvrhi::SamplerFeedbackTextureHandle texture) { return WriteBindlessItem(nvrhi::BindingSetItem::SamplerFeedbackTexture_UAV(0, texture), "SamplerFeedbackTexture_UAV"); }
-    bool RegisterTextureAtIndex(uint32_t index, nvrhi::TextureHandle texture) { return WriteBindlessItemAtIndex(index, nvrhi::BindingSetItem::Texture_SRV(index, texture), "Texture_SRV"); }
-    bool RegisterSamplerFeedbackTextureAtIndex(uint32_t index, nvrhi::SamplerFeedbackTextureHandle texture) { return WriteBindlessItemAtIndex(index, nvrhi::BindingSetItem::SamplerFeedbackTexture_UAV(index, texture), "SamplerFeedbackTexture_UAV"); }
+    void RegisterTextureAtIndex(uint32_t index, nvrhi::TextureHandle texture) { WriteBindlessItemAtIndex(index, nvrhi::BindingSetItem::Texture_SRV(index, texture), "Texture_SRV"); }
+    void RegisterSamplerFeedbackTextureAtIndex(uint32_t index, nvrhi::SamplerFeedbackTextureHandle texture) { WriteBindlessItemAtIndex(index, nvrhi::BindingSetItem::SamplerFeedbackTexture_UAV(index, texture), "SamplerFeedbackTexture_UAV"); }
 
     nvrhi::DescriptorTableHandle GetStaticTextureDescriptorTable() const { return m_StaticTextureDescriptorTable; }
     nvrhi::BindingLayoutHandle GetStaticTextureBindingLayout() const { return m_StaticTextureBindingLayout; }
@@ -374,7 +374,7 @@ public:
     // ─── Global bindless sampler heap ───
 
     void InitializeStaticBindlessSamplers();
-    bool RegisterSamplerAtIndex(uint32_t index, nvrhi::SamplerHandle sampler);
+    void RegisterSamplerAtIndex(uint32_t index, nvrhi::SamplerHandle sampler);
     nvrhi::DescriptorTableHandle GetStaticSamplerDescriptorTable() const { return m_StaticSamplerDescriptorTable; }
     nvrhi::BindingLayoutHandle GetStaticSamplerBindingLayout() const { return m_StaticSamplerBindingLayout; }
 
@@ -691,8 +691,8 @@ private:
     void FillUnusedBindlessSlots();
     // Rebuilds the OMM debug classification texture when the panel changed the selected primitive or mip.
     void UpdateOmmDebugTexture();
-    // Write a BindingSetItem at a known index, return success.
-    bool WriteBindlessItemAtIndex(uint32_t index, const nvrhi::BindingSetItem& item, const char* label);
+    // Write a BindingSetItem at a known index; the table must already exist.
+    void WriteBindlessItemAtIndex(uint32_t index, const nvrhi::BindingSetItem& item, const char* label);
 };
 
 // Mirrors SDL_Log to output.txt next to the executable (implemented in Renderer.cpp). The app's entry point

@@ -72,9 +72,9 @@ public:
     ~NrdIntegration();
 
     // Create NRD instance, allocate pool textures via RenderGraph, and build
-    // compute pipelines from NRD's embedded bytecode.  Must be called during
+    // compute pipelines from NRD's embedded bytecode. Must be called during
     // the RenderGraph Setup phase.
-    bool Initialize();
+    void Initialize();
 
     // width/height are the resolution the denoiser runs at, which is the resolution
     // of every input and output texture passed to RunDenoiserPasses.

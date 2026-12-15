@@ -37,6 +37,7 @@ void ImGuiRenderer::Initialize()
 
 bool ImGuiRenderer::Setup(RenderGraph& renderGraph)
 {
+    // No draw data before the first UI frame, and a minimized window has no drawable extent.
     ImDrawData* draw_data = ImGui::GetDrawData();
     if (!draw_data)
         return false;

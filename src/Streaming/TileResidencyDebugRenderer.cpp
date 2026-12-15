@@ -14,28 +14,37 @@ public:
 
     bool Setup(RenderGraph& renderGraph) override
     {
-        const int texIdx = g_Renderer.m_TileResidencyDebugTextureIdx;
-        if (texIdx < 0) return false;
+        nvfeedback::FeedbackManager* feedbackManager = g_Renderer.m_FeedbackManager.get();
+        SDL_assert(feedbackManager != nullptr);
 
-        nvfeedback::FeedbackTexture* feedbackTex = g_Renderer.m_FeedbackManager->GetTextureByIndex((uint32_t)texIdx);
-        if (!feedbackTex) return false;
+        // -1 closes the overlay; a selected index can also go stale when a streaming texture is unregistered.
+        const int texIdx = g_Renderer.m_TileResidencyDebugTextureIdx;
+        if (texIdx < 0 || static_cast<uint32_t>(texIdx) >= feedbackManager->GetNumTextures())
+            return false;
+
+        nvfeedback::FeedbackTexture* feedbackTex = feedbackManager->GetTextureByIndex(static_cast<uint32_t>(texIdx));
+        SDL_assert(feedbackTex != nullptr);
 
         nvrhi::TextureHandle reservedTex = feedbackTex->GetReservedTexture();
-        if (!reservedTex) return false;
+        SDL_assert(reservedTex != nullptr);
 
         return true;
     }
 
     void Render(nvrhi::CommandListHandle commandList, const RenderGraph& renderGraph) override
     {
-        const int texIdx = g_Renderer.m_TileResidencyDebugTextureIdx;
-        if (texIdx < 0) return;
+        nvfeedback::FeedbackManager* feedbackManager = g_Renderer.m_FeedbackManager.get();
+        SDL_assert(feedbackManager != nullptr);
 
-        nvfeedback::FeedbackTexture* feedbackTex = g_Renderer.m_FeedbackManager->GetTextureByIndex((uint32_t)texIdx);
-        if (!feedbackTex) return;
+        const int texIdx = g_Renderer.m_TileResidencyDebugTextureIdx;
+        if (texIdx < 0 || static_cast<uint32_t>(texIdx) >= feedbackManager->GetNumTextures())
+            return;
+
+        nvfeedback::FeedbackTexture* feedbackTex = feedbackManager->GetTextureByIndex(static_cast<uint32_t>(texIdx));
+        SDL_assert(feedbackTex != nullptr);
 
         nvrhi::TextureHandle reservedTex = feedbackTex->GetReservedTexture();
-        if (!reservedTex) return;
+        SDL_assert(reservedTex != nullptr);
 
         const nvrhi::TextureDesc& texDesc = reservedTex->getDesc();
         const uint32_t numMips = std::min(texDesc.mipLevels, 8u);

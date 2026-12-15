@@ -158,7 +158,7 @@ NrdIntegration::~NrdIntegration()
     }
 }
 
-bool NrdIntegration::Initialize()
+void NrdIntegration::Initialize()
 {
     
     nvrhi::DeviceHandle device = g_Renderer.m_RHI->m_NvrhiDevice;
@@ -180,7 +180,8 @@ bool NrdIntegration::Initialize()
         {
             SDL_Log("[NrdIntegration] nrd::CreateInstance failed for denoiser %s",
                     nrd::GetDenoiserString(m_Denoiser));
-            return false;
+            SDL_assert(false && "NrdIntegration: failed to create instance");
+            return;
         }
         SDL_Log("[NrdIntegration] NRD instance created for denoiser %s",
                 nrd::GetDenoiserString(m_Denoiser));
@@ -201,7 +202,7 @@ bool NrdIntegration::Initialize()
     if (!m_ConstantBuffer)
     {
         SDL_assert(false && "NrdIntegration: failed to create constant buffer");
-        return false;
+        return;
     }
 
     // -------------------------------------------------------------------------
@@ -219,7 +220,7 @@ bool NrdIntegration::Initialize()
             break;
         default:
             SDL_assert(false && "NrdIntegration: unknown NRD sampler mode");
-            return false;
+            return;
         }
     }
 
@@ -242,7 +243,7 @@ bool NrdIntegration::Initialize()
         if (!m_BindingLayout0)
         {
             SDL_assert(false && "NrdIntegration: failed to create CB+samplers binding layout");
-            return false;
+            return;
         }
     }
 
@@ -304,7 +305,7 @@ bool NrdIntegration::Initialize()
         if (!pipeline.Shader)
         {
             SDL_assert(false && "NrdIntegration: failed to create NRD shader");
-            return false;
+            return;
         }
 
         // Per-pipeline binding layout 1: texture SRV/UAV resources
@@ -335,7 +336,7 @@ bool NrdIntegration::Initialize()
         if (!pipeline.BindingLayout1)
         {
             SDL_assert(false && "NrdIntegration: failed to create resource binding layout");
-            return false;
+            return;
         }
 
         nvrhi::ComputePipelineDesc pipelineDesc;
@@ -345,13 +346,11 @@ bool NrdIntegration::Initialize()
         if (!pipeline.Pipeline)
         {
             SDL_assert(false && "NrdIntegration: failed to create compute pipeline");
-            return false;
+            return;
         }
 
         m_Pipelines.push_back(std::move(pipeline));
     }
-
-    return true;
 }
 
 void NrdIntegration::Setup(RenderGraph& renderGraph, uint32_t width, uint32_t height)

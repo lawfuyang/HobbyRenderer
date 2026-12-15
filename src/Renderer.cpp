@@ -2010,12 +2010,12 @@ void Renderer::FillUnusedBindlessSlots()
             filledTextures, filledSamplers);
 }
 
-bool Renderer::WriteBindlessItemAtIndex(uint32_t index, const nvrhi::BindingSetItem& item, const char* label)
+void Renderer::WriteBindlessItemAtIndex(uint32_t index, const nvrhi::BindingSetItem& item, const char* label)
 {
     if (!m_StaticTextureDescriptorTable)
     {
         SDL_LOG_ASSERT_FAIL("Descriptor table not initialized", "[Renderer] WriteBindlessItemAtIndex(%s): table not initialized", label);
-        return false;
+        return;
     }
 
     SINGLE_THREAD_GUARD();
@@ -2023,9 +2023,8 @@ bool Renderer::WriteBindlessItemAtIndex(uint32_t index, const nvrhi::BindingSetI
     if (!m_RHI->m_NvrhiDevice->writeDescriptorTable(m_StaticTextureDescriptorTable, item))
     {
         SDL_LOG_ASSERT_FAIL("Failed to write descriptor table entry", "[Renderer] WriteBindlessItemAtIndex(%s) failed at index %u", label, index);
-        return false;
+        return;
     }
-    return true;
 }
 
 void Renderer::InitializeStaticBindlessSamplers()
@@ -2058,12 +2057,12 @@ void Renderer::InitializeStaticBindlessSamplers()
     SDL_Log("[Renderer] Static bindless sampler system initialized");
 }
 
-bool Renderer::RegisterSamplerAtIndex(uint32_t index, nvrhi::SamplerHandle sampler)
+void Renderer::RegisterSamplerAtIndex(uint32_t index, nvrhi::SamplerHandle sampler)
 {
+    SDL_assert(sampler != nullptr);
+    SDL_assert(m_StaticSamplerDescriptorTable != nullptr);
     if (!sampler || !m_StaticSamplerDescriptorTable)
-    {
-        return false;
-    }
+        return;
 
     SINGLE_THREAD_GUARD();
 
@@ -2071,11 +2070,10 @@ bool Renderer::RegisterSamplerAtIndex(uint32_t index, nvrhi::SamplerHandle sampl
     if (!m_RHI->m_NvrhiDevice->writeDescriptorTable(m_StaticSamplerDescriptorTable, item))
     {
         SDL_LOG_ASSERT_FAIL("Failed to register sampler in global descriptor table", "[Renderer] Failed to register sampler at index %u", index);
-        return false;
+        return;
     }
     m_RegisteredSamplerIndices.insert(index);
     //SDL_Log("[Renderer] Registered sampler at index %u", index);
-    return true;
 }
 
 void Renderer::HashPipelineCommonState(size_t& h, const nvrhi::RenderState& renderState, const nvrhi::FramebufferInfoEx& fbInfo, const nvrhi::BindingLayoutVector& bindingLayouts)
