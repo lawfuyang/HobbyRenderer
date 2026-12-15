@@ -199,6 +199,22 @@ set(ML_INSTALL_DIR "${CMAKE_SOURCE_DIR}/external/MathLib")
 set(ML_SUBDIR "MathLib-${ML_VERSION}")
 set(ML_SRC_DIR "${ML_INSTALL_DIR}/${ML_SUBDIR}")
 
+# ---------------------------------------------------------------------------
+# Microsoft DirectStorage
+# ---------------------------------------------------------------------------
+set(DIRECTSTORAGE_VERSION "1.4.0" CACHE STRING
+    "Microsoft.Direct3D.DirectStorage NuGet version")
+set(DIRECTSTORAGE_URL
+    "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DirectStorage/${DIRECTSTORAGE_VERSION}")
+download_library("DirectStorage" "${DIRECTSTORAGE_VERSION}" "${DIRECTSTORAGE_URL}" "DirectStorage-*")
+set(DIRECTSTORAGE_INSTALL_DIR "${CMAKE_SOURCE_DIR}/external/DirectStorage")
+if(WIN32)
+    stage_dll("${DIRECTSTORAGE_INSTALL_DIR}/native/bin/x64/dstorage.dll"
+              "${CMAKE_SOURCE_DIR}/bin/dstorage.dll")
+    stage_dll("${DIRECTSTORAGE_INSTALL_DIR}/native/bin/x64/dstoragecore.dll"
+              "${CMAKE_SOURCE_DIR}/bin/dstoragecore.dll")
+endif()
+
 # ----------------------------------------------------------------------------
 # NVIDIA REAL-TIME DENOISERS (NRD)
 # ----------------------------------------------------------------------------
@@ -530,6 +546,11 @@ target_include_directories(${PROJECT_NAME} PRIVATE "${CMAKE_SOURCE_DIR}/external
 # NRD
 target_link_libraries(${PROJECT_NAME} PRIVATE NRD)
 target_include_directories(${PROJECT_NAME} PRIVATE "${NRD_SRC_DIR}/Include")
+
+# DirectStorage
+target_include_directories(${PROJECT_NAME} PRIVATE "${DIRECTSTORAGE_INSTALL_DIR}/native/include")
+target_link_directories(${PROJECT_NAME} PRIVATE "${DIRECTSTORAGE_INSTALL_DIR}/native/lib/x64")
+target_link_libraries(${PROJECT_NAME} PRIVATE dstorage)
 
 # SHARC
 target_include_directories(${PROJECT_NAME} PRIVATE "${CMAKE_SOURCE_DIR}/external/SHARC/include")

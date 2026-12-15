@@ -130,6 +130,7 @@ external/FSR_SDK
 external/doctest
 external/doctest.h
 external/RTXTS-TTM
+external/DirectStorage
 src/shaders/NRDShaders.cfg
 src/shaders/NRD.hlsli
 src/shaders/NRDConfig.hlsli
