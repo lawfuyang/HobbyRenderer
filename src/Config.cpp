@@ -183,6 +183,9 @@ void PrintHelp()
     SDL_Log("  --no-auto-exposure               Fixed exposure (no adaptation history in an exactness A/B)");
     SDL_Log("  --cluster-freeze-culling         Freeze the camera used for cluster culling (A/B determinism)");
     SDL_Log("  --stream-budget <MiB>            VRAM budget for texture + cluster streaming (0 = the OS budget)");
+    SDL_Log("  --no-directstorage               Disable DirectStorage (fallback to existing I/O paths)");
+    SDL_Log("  --directstorage-staging-mb <MiB> DirectStorage staging buffer size (default 32, 0 = runtime default)");
+    SDL_Log("  --directstorage-queue-cap <n>    DirectStorage queue capacity (default 2048, range 128..8192)");
     SDL_Log("  --cluster-stream-age <frames>    Untouched frames before a resident group is unloaded (default 16)");
     SDL_Log("  --cluster-io-mb-per-frame <MiB>  Group blob bytes streamed per frame from the cooked file (default 16, 0 = uncapped)");
     SDL_Log("  --rt-max-scene-mb <MiB>          VRAM a scene's vertices+indices+BLAS may need before RT is turned off (0 = GPU budget)");
@@ -528,6 +531,18 @@ void Config::ParseCommandLine(int argc, char* argv[])
             int mib = 0;
             if (ReadInt(args, mib, "Streaming VRAM budget (MiB)"))
                 cfg.m_StreamingBudgetMiB = mib > 0 ? static_cast<uint64_t>(mib) : 0;
+        }
+        else if (args.Is("--no-directstorage"))
+        {
+            SetFlag(cfg.m_bEnableDirectStorage, false, "DirectStorage disabled via command line");
+        }
+        else if (args.Is("--directstorage-staging-mb"))
+        {
+            ReadUInt(args, cfg.m_DirectStorageStagingMiB, "DirectStorage staging buffer (MiB)");
+        }
+        else if (args.Is("--directstorage-queue-cap"))
+        {
+            ReadUInt(args, cfg.m_DirectStorageQueueCapacity, "DirectStorage queue capacity");
         }
         else if (args.Is("--cluster-stream-age"))
         {

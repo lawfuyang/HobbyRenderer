@@ -71,6 +71,12 @@ struct Config
     // The VRAM budget both streaming systems spend: the texture tile heaps and the cluster group arena. 0 means
     // "whatever the OS says this application may use", which is the panel slider's default too.
     uint64_t m_StreamingBudgetMiB = 0;
+    // DirectStorage runtime toggle; --no-directstorage uses the existing mapped I/O paths.
+    bool m_bEnableDirectStorage = true;
+    // Staging buffer size passed to IDStorageFactory::SetStagingBufferSize; 0 = the runtime default.
+    uint32_t m_DirectStorageStagingMiB = 32;
+    // DirectStorage queue capacity; the runtime accepts 128..8192 entries.
+    uint32_t m_DirectStorageQueueCapacity = 2048;
     // Frames a resident group may go untouched before the age filter asks for it back.
     uint32_t m_ClusterStreamAgeThreshold = 16;
     // Bytes of group blobs copied out of the cooked file per frame. Bounds disk/PCIe bandwidth and the load

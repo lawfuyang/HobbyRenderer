@@ -439,6 +439,17 @@ bool Renderer::InitializeGPUStack(SDL_Window* window)
     SDL_Log("[Streaming] VRAM budget: %llu MB (card has %llu MB)", static_cast<unsigned long long>(m_StreamingBudgetMB),
             static_cast<unsigned long long>(m_RHI->GetVRAMTotalBytes() / (1024ull * 1024ull)));
 
+    if (Config::Get().m_bEnableDirectStorage)
+    {
+        if (!m_DirectStorage.Initialize(*m_RHI, Config::Get().m_DirectStorageStagingMiB,
+                                        Config::Get().m_DirectStorageQueueCapacity))
+            SDL_Log("[Init] DirectStorage unavailable, continuing without it");
+    }
+    else
+    {
+        SDL_Log("[Init] DirectStorage disabled via command line");
+    }
+
     // Opacity micromaps need DXR 1.2; optional, so a device without it simply renders as before.
     m_bOmmSupported = m_RHI->m_NvrhiDevice->queryFeatureSupport(nvrhi::Feature::RayTracingOpacityMicromap);
     m_bEnableOmm = m_bOmmSupported && Config::Get().m_EnableOmm;
@@ -1063,6 +1074,9 @@ void Renderer::Shutdown()
     // Shutdown texture streaming before scene resources are released
     SDL_Log("[Shutdown] Texture streaming");
     ShutdownStreaming();
+
+    SDL_Log("[Shutdown] DirectStorage");
+    m_DirectStorage.Shutdown();
 
     // Shutdown scene and free its GPU resources
     SDL_Log("[Shutdown] Scene");

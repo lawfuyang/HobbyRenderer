@@ -4,6 +4,7 @@
 #include "CameraStateManager.h"
 #include "CommonResources.h"
 #include "Config.h"
+#include "DirectStorage.h"
 #include "GpuPassTimers.h"
 #include "GraphicRHI.h"
 #include "RenderGraph.h"
@@ -442,6 +443,9 @@ public:
     // declaration order, so all GPU resources in this object die while the device is still alive.
     // Nothing below may be declared before m_RHI.
     std::unique_ptr<GraphicRHI> m_RHI;
+
+    // DirectStorage context; destroyed before m_RHI so its queues release before the D3D12 device.
+    DirectStorage m_DirectStorage;
 
     // Shared GPU resources (samplers, default textures, the unit-sphere mesh and its BLAS). Owned here
     // rather than in a function-local static: a static is destroyed at process exit, i.e. after
