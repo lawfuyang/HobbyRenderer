@@ -93,7 +93,9 @@ namespace nvfeedback
         for (CompletedRequest& cr : local)
         {
             SDL_assert(cr.m_Request.m_OnComplete);
-            cr.m_Request.m_OnComplete(cr.m_Request, cr.m_TileData.data(), cr.m_TileData.size(), cmd);
+            const void* tileData = cr.m_MappedTileData ? static_cast<const void*>(cr.m_MappedTileData)
+                                                        : static_cast<const void*>(cr.m_TileData.data());
+            cr.m_Request.m_OnComplete(cr.m_Request, tileData, cr.m_TileDataSize, cmd);
             processed++;
         }
 
@@ -111,8 +113,6 @@ namespace nvfeedback
 
     void AsyncTileIO::WorkerLoop()
     {
-        std::vector<uint8_t> scratch;
-
         while (true)
         {
             TileRequest req;
@@ -157,22 +157,33 @@ namespace nvfeedback
             //         req.m_TileWidthInTexels, req.m_TileHeightInTexels,
             //         tileBlocksW, tileBlocksH, tileDataSize, mipOffset);
 
-            // Resize scratch buffer (only grows, never shrinks)
-            if (scratch.size() < tileDataSize)
-                scratch.resize(tileDataSize);
-
-            ExtractTile(
-                ddsBase + mipOffset,
-                mipWidth,
-                req.m_TileXInTexels, req.m_TileYInTexels,
-                req.m_TileWidthInTexels, req.m_TileHeightInTexels,
-                req.m_BytesPerBlock, req.m_BlockSize,
-                scratch.data());
+            // A tile that spans the full mip width is already contiguous in the mapping (its row pitch is the
+            // mip row pitch), so point at it directly; only strided tiles need a repacked copy.
+            const uint32_t blocksPerRow = (mipWidth + req.m_BlockSize - 1) / req.m_BlockSize;
+            const uint32_t srcBlockX = req.m_TileXInTexels / req.m_BlockSize;
+            const uint32_t srcBlockY = req.m_TileYInTexels / req.m_BlockSize;
+            const uint32_t rowPitchSrc = blocksPerRow * req.m_BytesPerBlock;
+            const bool bContiguousFullWidth = (srcBlockX == 0 && tileBlocksW == blocksPerRow);
 
             // ── Push to completed queue ──
             CompletedRequest cr;
+            cr.m_TileDataSize = tileDataSize;
+            if (bContiguousFullWidth)
+            {
+                cr.m_MappedTileData = ddsBase + mipOffset + static_cast<size_t>(srcBlockY) * rowPitchSrc;
+            }
+            else
+            {
+                cr.m_TileData.resize(tileDataSize);
+                ExtractTile(
+                    ddsBase + mipOffset,
+                    mipWidth,
+                    req.m_TileXInTexels, req.m_TileYInTexels,
+                    req.m_TileWidthInTexels, req.m_TileHeightInTexels,
+                    req.m_BytesPerBlock, req.m_BlockSize,
+                    cr.m_TileData.data());
+            }
             cr.m_Request = std::move(req);
-            cr.m_TileData.assign(scratch.data(), scratch.data() + tileDataSize);
 
             {
                 std::lock_guard<std::mutex> lock(m_CompletedMutex);

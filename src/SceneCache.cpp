@@ -1,5 +1,6 @@
 #include "SceneCache.h"
 #include "SceneLoader.h"
+#include "Utilities.h"
 
 namespace SceneCache
 {
@@ -49,6 +50,74 @@ namespace
             os.write(kZeros, chunk);
             count -= chunk;
         }
+    }
+
+    // A std::streambuf over a mapped file so the existing stream readers (ReadPOD, ReadVector,
+    // ClusterLod::ReadFromStream) read directly from the mapping instead of an ifstream buffer.
+    class MappedStreamBuf : public std::streambuf
+    {
+    public:
+        explicit MappedStreamBuf(const MemoryMappedDataReader& mapping)
+        {
+            char* begin = const_cast<char*>(static_cast<const char*>(mapping.GetData()));
+            setg(begin, begin, begin + mapping.GetSize());
+        }
+
+    protected:
+        pos_type seekoff(off_type off, std::ios_base::seekdir way, std::ios_base::openmode which) override
+        {
+            if ((which & std::ios_base::in) == 0)
+                return pos_type(off_type(-1));
+
+            char* base = eback();
+            char* next = nullptr;
+            switch (way)
+            {
+            case std::ios_base::beg: next = base + off; break;
+            case std::ios_base::cur: next = gptr() + off; break;
+            case std::ios_base::end: next = egptr() + off; break;
+            default: return pos_type(off_type(-1));
+            }
+
+            if (next < base || next > egptr())
+                return pos_type(off_type(-1));
+            setg(base, next, egptr());
+            return pos_type(static_cast<off_type>(next - base));
+        }
+
+        pos_type seekpos(pos_type pos, std::ios_base::openmode which) override
+        {
+            return seekoff(static_cast<off_type>(pos), std::ios_base::beg, which);
+        }
+    };
+
+    // Returns a view of a POD array stored in the cooked file instead of copying it into a vector.
+    template <typename T>
+    bool ReadMappedArray(std::istream& is, const MemoryMappedDataReader& mapping,
+                         const T*& outData, size_t& outCount)
+    {
+        uint64_t count = 0;
+        ReadPOD(is, count);
+        if (is.fail() || count > mapping.GetSize() / sizeof(T))
+            return false;
+
+        const std::streampos pos = is.tellg();
+        if (pos < 0)
+            return false;
+        const size_t offset = static_cast<size_t>(pos);
+        const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+        if (offset > mapping.GetSize() || bytes > mapping.GetSize() - offset)
+            return false;
+
+        const uint8_t* ptr = static_cast<const uint8_t*>(mapping.GetDataAt(offset));
+        if (count != 0 && (reinterpret_cast<uintptr_t>(ptr) % alignof(T)) != 0)
+            return false;
+
+        outData = count != 0 ? reinterpret_cast<const T*>(ptr) : nullptr;
+        outCount = static_cast<size_t>(count);
+        if (bytes != 0)
+            is.seekg(static_cast<std::streamoff>(bytes), std::ios_base::cur);
+        return !is.fail();
     }
 }
 
@@ -241,11 +310,11 @@ bool SaveCookedMesh(
     // where the extra read costs more than it is worth.
     if (blobBytes != 0 && blobBytes <= (256ull << 20))
     {
-        std::ifstream verify(cachePath, std::ios::binary);
+        const std::string verifyPath = cachePath.string();
+        MemoryMappedDataReader verify{ std::string_view(verifyPath) };
         std::vector<uint32_t> expected;
-        std::vector<uint8_t> loaded;
         std::vector<uint8_t> raw;
-        for (size_t i = 0; i < groupSources.size() && verify.is_open(); ++i)
+        for (size_t i = 0; i < groupSources.size() && verify.IsValid(); ++i)
         {
             const ClusterLod::GroupBlobRef& ref = outBlobs.m_Groups[i];
             const GroupCounts counts = CountGroup(groupSources[i]);
@@ -253,13 +322,15 @@ bool SaveCookedMesh(
             expected.assign(ref.m_RawByteSize / sizeof(uint32_t), 0u);
             std::copy(words.begin(), words.end(), expected.begin());
 
-            loaded.assign(ref.m_ByteSize, 0);
-            verify.seekg(std::streamoff(ref.m_FileOffset));
-            verify.read(reinterpret_cast<char*>(loaded.data()), std::streamsize(loaded.size()));
+            const bool bInRange = ref.m_FileOffset <= verify.GetSize() &&
+                ref.m_ByteSize <= verify.GetSize() - ref.m_FileOffset;
+            const uint8_t* loaded = bInRange
+                ? static_cast<const uint8_t*>(verify.GetDataAt(static_cast<size_t>(ref.m_FileOffset)))
+                : nullptr;
 
             raw.assign(ref.m_RawByteSize, 0);
-            if (!verify.good() ||
-                !ClusterLod::DecodeGroupBlob(loaded.data(), ref.m_ByteSize, counts.m_Triangles, counts.m_Vertices,
+            if (!bInRange ||
+                !ClusterLod::DecodeGroupBlob(loaded, ref.m_ByteSize, counts.m_Triangles, counts.m_Vertices,
                     raw.data()) ||
                 memcmp(raw.data(), expected.data(), expected.size() * sizeof(uint32_t)) != 0)
             {
@@ -441,23 +512,23 @@ bool WriteCookedPart(const std::filesystem::path& partPath, uint32_t meshIndex, 
 
 bool ReadCookedPartHeader(const std::filesystem::path& partPath, CookedPartHeader& header)
 {
-    std::ifstream is(partPath, std::ios::binary);
-    if (!is.is_open())
+    const std::string partPathString = partPath.string();
+    MemoryMappedDataReader mapping{ std::string_view(partPathString) };
+    if (!mapping.IsValid() || mapping.GetSize() < sizeof(CookedPartHeader))
         return false;
-    ReadPOD(is, header);
-    if (!is.good() || header.m_Magic != kCookedPartMagic || header.m_Version != kCookedPartVersion)
+    std::memcpy(&header, mapping.GetData(), sizeof(CookedPartHeader));
+    if (header.m_Magic != kCookedPartMagic || header.m_Version != kCookedPartVersion)
         return false;
 
     // The resume marker is the file's existence, so a part that is the wrong size (a write that was cut short,
     // or a part from an older layout) must be rejected and redone rather than trusted.
     const uint64_t expected = sizeof(CookedPartHeader) + header.m_ClusterBytes + sizeof(uint32_t) +
         uint64_t(header.m_GroupCount) * sizeof(ClusterLod::GroupBlobRef) + header.m_BlobBytes;
-    std::error_code ec;
-    const auto actual = std::filesystem::file_size(partPath, ec);
-    if (ec || uint64_t(actual) != expected)
+    const uint64_t actual = mapping.GetSize();
+    if (actual != expected)
     {
         SDL_Log("[SceneCache] Part %s is %llu bytes, its header promises %llu: re-importing it",
-            partPath.filename().string().c_str(), static_cast<unsigned long long>(ec ? 0 : actual),
+            partPath.filename().string().c_str(), static_cast<unsigned long long>(actual),
             static_cast<unsigned long long>(expected));
         return false;
     }
@@ -472,12 +543,16 @@ bool ReadCookedPart(const std::filesystem::path& partPath, CookedPartHeader& hea
     if (!ReadCookedPartHeader(partPath, header))
         return false;
 
-    std::ifstream is(partPath, std::ios::binary);
-    if (!is.is_open())
+    const std::string partPathString = partPath.string();
+    MemoryMappedDataReader mapping{ std::string_view(partPathString) };
+    if (!mapping.IsValid())
         return false;
+
+    MappedStreamBuf streamBuf(mapping);
+    std::istream is(&streamBuf);
     ReadPOD(is, header);
     ClusterLod::ReadFromStream(is, clusters);
-    return is.good();
+    return !is.fail();
 }
 
 bool AssembleCookedMesh(const std::filesystem::path& cachePath, const std::vector<Scene::Mesh>& meshes,
@@ -561,19 +636,38 @@ bool AssembleCookedMesh(const std::filesystem::path& cachePath, const std::vecto
     size_t globalGroup = 0;
     for (size_t p = 0; p < parts.size(); ++p)
     {
-        std::ifstream part(parts[p], std::ios::binary);
+        const std::string partPathString = parts[p].string();
+        MemoryMappedDataReader part{ std::string_view(partPathString) };
+        if (!part.IsValid())
+        {
+            SDL_Log("[SceneCache] Failed to map part file: %s", partPathString.c_str());
+            return false;
+        }
+        MappedStreamBuf streamBuf(part);
+        std::istream is(&streamBuf);
         CookedPartHeader header{};
-        ReadPOD(part, header);
-        part.seekg(std::streamoff(sizeof(CookedPartHeader) + int64_t(header.m_ClusterBytes)));
+        ReadPOD(is, header);
+        const uint64_t tableOffset = sizeof(CookedPartHeader) + header.m_ClusterBytes;
+        if (tableOffset > part.GetSize())
+        {
+            SDL_Log("[SceneCache] Failed to read part blob table: %s", partPathString.c_str());
+            return false;
+        }
+        is.seekg(static_cast<std::streamoff>(tableOffset), std::ios_base::beg);
         uint32_t groupCount = 0;
-        ReadPOD(part, groupCount);
+        ReadPOD(is, groupCount);
         SDL_assert(groupCount == header.m_GroupCount);
         for (uint32_t g = 0; g < groupCount; ++g)
         {
             ClusterLod::GroupBlobRef ref{};
-            ReadPOD(part, ref);
+            ReadPOD(is, ref);
             ref.m_FileOffset += offset;
             outBlobs.m_Groups[globalGroup++] = ref;
+        }
+        if (is.fail())
+        {
+            SDL_Log("[SceneCache] Failed to read part blob table: %s", partPathString.c_str());
+            return false;
         }
         offset += header.m_BlobBytes;
     }
@@ -588,29 +682,31 @@ bool AssembleCookedMesh(const std::filesystem::path& cachePath, const std::vecto
         WritePOD(os, ref);
     WriteZeroBytes(os, sectionStart - uint64_t(os.tellp()));
 
-    // Stream each part's blob region in and delete the part as it goes.
-    std::vector<char> buffer;
+    // Copy each part's blob region straight from its mapping and delete the part as it goes.
     for (size_t p = 0; p < parts.size(); ++p)
     {
         const CookedPartHeader& header = headers[p];
-        std::ifstream part(parts[p], std::ios::binary);
-        part.seekg(std::streamoff(sizeof(CookedPartHeader) + int64_t(header.m_ClusterBytes) + sizeof(uint32_t) +
-            int64_t(header.m_GroupCount) * int64_t(sizeof(ClusterLod::GroupBlobRef))));
-        buffer.resize(size_t(std::min<uint64_t>(header.m_BlobBytes, 32ull << 20)));
-        uint64_t remaining = header.m_BlobBytes;
-        while (remaining != 0)
+        const uint64_t blobOffset = sizeof(CookedPartHeader) + header.m_ClusterBytes + sizeof(uint32_t) +
+            uint64_t(header.m_GroupCount) * sizeof(ClusterLod::GroupBlobRef);
         {
-            const size_t chunk = size_t(std::min<uint64_t>(remaining, buffer.size()));
-            part.read(buffer.data(), std::streamsize(chunk));
-            if (!part.good())
+            const std::string partPathString = parts[p].string();
+            MemoryMappedDataReader part{ std::string_view(partPathString) };
+            if (!part.IsValid() || blobOffset > part.GetSize() || header.m_BlobBytes > part.GetSize() - blobOffset)
             {
                 SDL_Log("[SceneCache] Failed to read part blob data: %s", parts[p].string().c_str());
                 return false;
             }
-            os.write(buffer.data(), std::streamsize(chunk));
-            remaining -= chunk;
+            if (header.m_BlobBytes != 0)
+            {
+                os.write(static_cast<const char*>(part.GetDataAt(static_cast<size_t>(blobOffset))),
+                    static_cast<std::streamsize>(header.m_BlobBytes));
+                if (!os.good())
+                {
+                    SDL_Log("[SceneCache] Failed to write part blob data: %s", parts[p].string().c_str());
+                    return false;
+                }
+            }
         }
-        part.close();
 
         std::error_code ec;
         std::filesystem::remove(parts[p], ec);
@@ -645,13 +741,19 @@ bool LoadCookedMesh(
     const std::filesystem::path& cachePath,
     std::vector<Scene::Mesh>&            outMeshes,
     std::vector<srrhi::MeshData>&        outMeshData,
-    std::vector<srrhi::VertexQuantized>& outVerticesQuantized,
-    std::vector<uint32_t>&               outIndices,
+    GeometryArrays&                      outGeometry,
     ClusterLod::BlobFile&                outBlobs)
 {
-    std::ifstream is(cachePath, std::ios::binary);
-    if (!is.is_open())
+    outGeometry = GeometryArrays{};
+
+    const std::string pathString = cachePath.string();
+    std::shared_ptr<MemoryMappedDataReader> mapping =
+        std::make_shared<MemoryMappedDataReader>(std::string_view(pathString));
+    if (!mapping->IsValid())
         return false;
+
+    MappedStreamBuf streamBuf(*mapping);
+    std::istream is(&streamBuf);
 
     // Validate header
     uint32_t magic = 0;
@@ -710,10 +812,15 @@ bool LoadCookedMesh(
             ClusterLod::ReadFromStream(is, clusters);
     }
 
-    // POD arrays
+    // POD arrays: mesh data is copied, the geometry arrays stay as views into the mapping.
     ReadVector(is, outMeshData);
-    ReadVector(is, outVerticesQuantized);
-    ReadVector(is, outIndices);
+    if (!ReadMappedArray(is, *mapping, outGeometry.m_Vertices, outGeometry.m_VertexCount) ||
+        !ReadMappedArray(is, *mapping, outGeometry.m_Indices, outGeometry.m_IndexCount))
+    {
+        SDL_Log("[SceneCache] Cache geometry arrays are invalid in: %s", pathString.c_str());
+        outGeometry = GeometryArrays{};
+        return false;
+    }
 
     // The group blob table. The blob bytes after it are not read at all: the renderer maps the file and copies
     // each group straight into the arena.
@@ -731,11 +838,15 @@ bool LoadCookedMesh(
         ReadPOD(is, ref);
     outBlobs.m_Path = cachePath;
 
-    if (!is.good() && !is.eof())
+    if (is.fail())
     {
-        SDL_Log("[SceneCache] Read error while loading cache: %s", cachePath.string().c_str());
+        SDL_Log("[SceneCache] Read error while loading cache: %s", pathString.c_str());
+        outGeometry = GeometryArrays{};
         return false;
     }
+
+    if (outGeometry.m_VertexCount != 0 || outGeometry.m_IndexCount != 0)
+        outGeometry.m_CacheMapping = std::move(mapping);
 
     return true;
 }
@@ -743,11 +854,11 @@ bool LoadCookedMesh(
 bool LoadOrCookMeshData(
     const std::filesystem::path& scenePath,
     Scene& scene,
-    std::vector<srrhi::VertexQuantized>& outVerticesQuantized,
-    std::vector<uint32_t>& outIndices,
+    GeometryArrays& outGeometry,
     ClusterLod::BlobFile& outBlobs)
 {
     outBlobs.Clear();
+    outGeometry = GeometryArrays{};
     // Compute cache path: <scene_stem>_mesh.bin alongside the glTF
     const std::filesystem::path cachePath = scenePath.parent_path() / (scenePath.stem().string() + "_mesh.bin");
 
@@ -757,9 +868,7 @@ bool LoadOrCookMeshData(
         bool loaded = LoadCookedMesh(cachePath,
             scene.m_Meshes,
             scene.m_MeshData,
-
-            outVerticesQuantized,
-            outIndices,
+            outGeometry,
             outBlobs);
         if (loaded)
         {
@@ -776,18 +885,20 @@ bool LoadOrCookMeshData(
             return true;
         }
         SDL_Log("[SceneCache] Cache file exists but failed to load, falling back to glTF...");
+        outGeometry = GeometryArrays{};
     }
 
     // 2. Cache miss — process meshes from glTF. A streamed import needs somewhere for its part files: the cooked
     // cache's own path plus ".parts".
     SceneLoader::SetStreamImportPartsBase(cachePath);
     bool success = SceneLoader::ProcessMeshesFromGLTF(
-        scenePath.string(), scene, outVerticesQuantized, outIndices);
+        scenePath.string(), scene, outGeometry.m_OwnedVertices, outGeometry.m_OwnedIndices);
     if (!success)
     {
         SDL_Log("[SceneCache] Failed to process meshes from glTF");
         return false;
     }
+    outGeometry.SetOwnedViews();
 
     // Recompute node bounding spheres now that mesh data is available.
     for (int ni = 0; ni < (int)scene.m_Nodes.size(); ++ni)
@@ -809,8 +920,8 @@ bool LoadOrCookMeshData(
         saved = SaveCookedMesh(cachePath,
             scene.m_Meshes,
             scene.m_MeshData,
-            outVerticesQuantized,
-            outIndices,
+            outGeometry.m_OwnedVertices,
+            outGeometry.m_OwnedIndices,
             outBlobs);
     }
     if (saved)

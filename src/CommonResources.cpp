@@ -475,28 +475,22 @@ void CommonResources::Initialize()
         auto LoadBruneton = [&](const char* filename, const char* debugName, nvrhi::TextureHandle& outTexture, uint32_t width, uint32_t height, uint32_t depth = 1)
         {
             std::filesystem::path path = std::filesystem::path(basePath) / "bruneton" / filename;
-            std::ifstream file(path, std::ios::binary | std::ios::ate);
-            if (!file.is_open())
+            MemoryMappedDataReader file(path.string());
+            if (!file.IsValid())
             {
                 SDL_LOG_ASSERT_FAIL("Failed to load Bruneton texture", "Failed to open %s", path.generic_string().c_str());
                 return;
             }
 
-            const std::streamoff fileSize = file.tellg();
-            if (fileSize < 0 || (static_cast<uint64_t>(fileSize) % sizeof(float)) != 0)
+            const size_t size = file.GetSize();
+            if ((static_cast<uint64_t>(size) % sizeof(float)) != 0)
             {
                 SDL_LOG_ASSERT_FAIL("Failed to load Bruneton texture", "Bad file size for %s", path.generic_string().c_str());
                 return;
             }
 
-            const size_t size = static_cast<size_t>(fileSize);
-            file.seekg(0, std::ios::beg);
-            std::vector<float> data(size / sizeof(float));
-            if (!file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size)))
-            {
-                SDL_LOG_ASSERT_FAIL("Failed to load Bruneton texture", "Failed to read %s", path.generic_string().c_str());
-                return;
-            }
+            const float* data = static_cast<const float*>(file.GetData());
+            const size_t floatCount = size / sizeof(float);
 
             const bool bUseHalfFloat = true; // We can use half float since the data is mostly low dynamic range, and it saves memory and bandwidth
 
@@ -516,8 +510,8 @@ void CommonResources::Initialize()
 
             if (bUseHalfFloat)
             {
-                std::vector<uint16_t> halfData(data.size());
-                for (size_t i = 0; i < data.size(); ++i)
+                std::vector<uint16_t> halfData(floatCount);
+                for (size_t i = 0; i < floatCount; ++i)
                 {
                     halfData[i] = DirectX::PackedVector::XMConvertFloatToHalf(data[i]);
                 }
@@ -526,7 +520,7 @@ void CommonResources::Initialize()
             }
             else
             {
-                ::UploadTexture(commandList, outTexture, desc, data.data(), data.size() * sizeof(float));
+                ::UploadTexture(commandList, outTexture, desc, data, size);
             }
         };
 

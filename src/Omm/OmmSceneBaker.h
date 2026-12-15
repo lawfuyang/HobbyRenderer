@@ -11,8 +11,8 @@ class Scene;
 // block-compressed texture can be baked: the bake reads the alpha channel from the mapped DDS bytes, and there
 // is no CPU copy of an uncompressed texture. Returns the number of primitives that ended up with at least one
 // mask; callers can compare that against the number of masked primitives to see what was skipped.
-size_t BakeSceneOmm(Scene& scene, const std::vector<srrhi::VertexQuantized>& vertices,
-                    const std::vector<uint32_t>& indices, const OmmBakeParams& params);
+size_t BakeSceneOmm(Scene& scene, std::span<const srrhi::VertexQuantized> vertices,
+                    std::span<const uint32_t> indices, const OmmBakeParams& params);
 
 // Reads and classifies the alpha mip of one primitive's base-colour texture for the debug view. The primitive is
 // addressed by its flat index over Scene::Mesh::m_Primitives, the same order the panel lists them in. Returns

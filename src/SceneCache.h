@@ -2,6 +2,8 @@
 
 #include "Scene.h"
 
+class MemoryMappedDataReader;
+
 namespace SceneCache
 {
     // ─────────────────────────────────────────────────────────────────────────────
@@ -154,6 +156,32 @@ namespace SceneCache
             is.read(reinterpret_cast<char*>(vec.data()), count * sizeof(T));
     }
 
+    // Scene-wide vertex and index arrays. A cooked-cache load leaves them as views into the mapping of the
+    // cooked file (no copy into system RAM); a glTF cook fills the owned vectors instead.
+    struct GeometryArrays
+    {
+        std::shared_ptr<MemoryMappedDataReader> m_CacheMapping; // keeps m_Vertices / m_Indices alive
+        std::vector<srrhi::VertexQuantized> m_OwnedVertices;
+        std::vector<uint32_t> m_OwnedIndices;
+        const srrhi::VertexQuantized* m_Vertices = nullptr;
+        size_t m_VertexCount = 0;
+        const uint32_t* m_Indices = nullptr;
+        size_t m_IndexCount = 0;
+
+        void SetOwnedViews()
+        {
+            m_CacheMapping.reset();
+            m_Vertices = m_OwnedVertices.empty() ? nullptr : m_OwnedVertices.data();
+            m_VertexCount = m_OwnedVertices.size();
+            m_Indices = m_OwnedIndices.empty() ? nullptr : m_OwnedIndices.data();
+            m_IndexCount = m_OwnedIndices.size();
+        }
+
+        std::span<const srrhi::VertexQuantized> Vertices() const { return { m_Vertices, m_VertexCount }; }
+        std::span<const uint32_t> Indices() const { return { m_Indices, m_IndexCount }; }
+        bool IsEmpty() const { return m_VertexCount == 0 && m_IndexCount == 0; }
+    };
+
     // ── Cooked mesh save/load ─────────────────────────────────────────────────
 
     // Save mesh-processed data to a binary file.
@@ -166,14 +194,13 @@ namespace SceneCache
         const std::vector<uint32_t>&              allIndices,
         ClusterLod::BlobFile&                     outBlobs);
 
-    // Load mesh-processed data from a binary file.
+    // Load mesh-processed data from a binary file. The geometry arrays are views into the mapped file.
     // Returns true on success; false if file is missing, corrupt, or wrong version.
     bool LoadCookedMesh(
         const std::filesystem::path& cachePath,
         std::vector<Scene::Mesh>&            outMeshes,
         std::vector<srrhi::MeshData>&        outMeshData,
-        std::vector<srrhi::VertexQuantized>& outVerticesQuantized,
-        std::vector<uint32_t>&               outIndices,
+        GeometryArrays&                      outGeometry,
         ClusterLod::BlobFile&                outBlobs);
 
     // Check whether the cached file exists and is newer than the source file.
@@ -186,8 +213,7 @@ namespace SceneCache
     bool LoadOrCookMeshData(
         const std::filesystem::path& scenePath,
         Scene& scene,
-        std::vector<srrhi::VertexQuantized>& outVerticesQuantized,
-        std::vector<uint32_t>& outIndices,
+        GeometryArrays& outGeometry,
         ClusterLod::BlobFile& outBlobs);
 
 } // namespace SceneCache

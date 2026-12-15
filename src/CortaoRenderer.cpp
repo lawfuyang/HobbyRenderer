@@ -338,8 +338,8 @@ private:
         const std::filesystem::path path =
             std::filesystem::path(SDL_GetBasePath()) / "cortao" / "24x24x16x16_R16_UINT.bin";
 
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file.is_open())
+        MemoryMappedDataReader file(path.string());
+        if (!file.IsValid())
         {
             SDL_LOG_ASSERT_FAIL("Failed to load CORTAO occluder lookup table",
                                 "Failed to open %s; CORTAO is disabled for this session",
@@ -347,22 +347,12 @@ private:
             return;
         }
 
-        const std::streamoff fileSize = file.tellg();
         const size_t expectedSize = size_t(kLutWidth) * kLutHeight * kLutDepth * sizeof(uint16_t);
-        if (fileSize < 0 || size_t(fileSize) != expectedSize)
+        if (file.GetSize() != expectedSize)
         {
             SDL_LOG_ASSERT_FAIL("Failed to load CORTAO occluder lookup table",
                                 "%s is %lld bytes, expected %zu",
-                                path.generic_string().c_str(), (long long)fileSize, expectedSize);
-            return;
-        }
-
-        file.seekg(0, std::ios::beg);
-        std::vector<uint16_t> data(expectedSize / sizeof(uint16_t));
-        if (!file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(expectedSize)))
-        {
-            SDL_LOG_ASSERT_FAIL("Failed to load CORTAO occluder lookup table", "Failed to read %s",
-                                path.generic_string().c_str());
+                                path.generic_string().c_str(), (long long)file.GetSize(), expectedSize);
             return;
         }
 
@@ -383,7 +373,7 @@ private:
 
         nvrhi::CommandListHandle cmd = g_Renderer.AcquireCommandList();
         ScopedCommandList scopedCmd{ cmd, "CortaoOccluderLookup" };
-        UploadTexture(scopedCmd, m_OccluderLookup, desc, data.data(), expectedSize);
+        UploadTexture(scopedCmd, m_OccluderLookup, desc, file.GetData(), expectedSize);
     }
 
     nvrhi::TextureHandle m_OccluderLookup;

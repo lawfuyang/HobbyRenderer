@@ -267,6 +267,10 @@ set(NRD_EMBEDS_SPIRV_SHADERS OFF)
 set(NRD_EMBEDS_DXIL_SHADERS OFF)
 set(NRD_EMBEDS_DXBC_SHADERS OFF)
 add_subdirectory(${NRD_SRC_DIR})
+if(MSVC)
+    # MathLib's DoubleToGequal / DoubleToLequal discard frexp()'s result, while NRD builds with /W4 /WX.
+    target_compile_options(NRD PRIVATE /wd4834)
+endif()
 
 add_subdirectory(external/nvrhi)
 add_subdirectory(external/meshoptimizer)

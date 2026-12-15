@@ -1,4 +1,5 @@
 #include "CameraStateManager.h"
+#include "Utilities.h"
 
 namespace
 {
@@ -53,21 +54,6 @@ namespace
             else                out += c;
         }
         return out;
-    }
-
-    // Read the entire contents of a file. Returns empty string on failure.
-    std::string ReadWholeFile(std::string_view path)
-    {
-        std::ifstream f(std::string(path), std::ios::binary | std::ios::ate);
-        if (!f.is_open())
-            return {};
-        size_t size = static_cast<size_t>(f.tellg());
-        if (size == 0)
-            return {};
-        std::string content(size, '\0');
-        f.seekg(0);
-        f.read(content.data(), static_cast<std::streamsize>(size));
-        return content;
     }
 
     // Canonical path key — every Save / Load / SetScenePath calls this inline.
@@ -179,6 +165,15 @@ namespace
         return result;
     }
 
+    // Parse all entries straight out of a mapping of the file, so the camera state is never copied into a string.
+    std::map<std::string, CameraSavedState> ReadAllEntries(std::string_view path)
+    {
+        MemoryMappedDataReader mapped(path);
+        if (!mapped.IsValid())
+            return {};
+        return ParseAllEntries(std::string_view(static_cast<const char*>(mapped.GetData()), mapped.GetSize()));
+    }
+
     // Write all entries to a file as pretty-printed JSON.
     void WriteAllEntries(std::string_view path, const std::map<std::string, CameraSavedState>& allStates)
     {
@@ -270,8 +265,7 @@ void CameraStateManager::SaveCamera(std::string_view scenePath, const CameraSave
 {
     std::string key = NormalizePath(scenePath);
 
-    std::string json = ReadWholeFile(m_JsonPath);
-    std::map<std::string, CameraSavedState> allStates = ParseAllEntries(json);
+    std::map<std::string, CameraSavedState> allStates = ReadAllEntries(m_JsonPath);
 
     allStates[key] = state;
 
@@ -282,8 +276,7 @@ bool CameraStateManager::LoadCamera(std::string_view scenePath, CameraSavedState
 {
     std::string key = NormalizePath(scenePath);
 
-    std::string json = ReadWholeFile(m_JsonPath);
-    std::map<std::string, CameraSavedState> allStates = ParseAllEntries(json);
+    std::map<std::string, CameraSavedState> allStates = ReadAllEntries(m_JsonPath);
 
     auto it = allStates.find(key);
     if (it != allStates.end())

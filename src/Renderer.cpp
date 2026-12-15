@@ -159,18 +159,20 @@ void Renderer::LoadShaders()
 
     for (const auto& [pathStr, ids] : fileToIDs)
     {
-        const std::vector<uint8_t> binary = ReadBinaryFile(pathStr);
-        if (binary.empty())
+        MemoryMappedDataReader fileData{ std::string_view(pathStr) };
+        if (!fileData.IsValid())
         {
-            SDL_LOG_ASSERT_FAIL("Failed to read shader file", "Failed to read shader file: %s", pathStr.c_str());
+            SDL_LOG_ASSERT_FAIL("Failed to map shader file", "Failed to map shader file: %s", pathStr.c_str());
             continue;
         }
+        const void* binary = fileData.GetData();
+        const size_t binarySize = fileData.GetSize();
 
-        const bool bIsBlob = (binary.size() >= BLOB_SIGNATURE.size()) &&
-                             (std::memcmp(binary.data(), BLOB_SIGNATURE.data(), BLOB_SIGNATURE.size()) == 0);
+        const bool bIsBlob = (binarySize >= BLOB_SIGNATURE.size()) &&
+                             (std::memcmp(binary, BLOB_SIGNATURE.data(), BLOB_SIGNATURE.size()) == 0);
 
         SDL_Log("[Init] Shader file: %s (%zu bytes, %s)",
-                pathStr.c_str(), binary.size(), bIsBlob ? "blob" : "single");
+                pathStr.c_str(), binarySize, bIsBlob ? "blob" : "single");
 
         for (const uint32_t id : ids)
         {
@@ -212,12 +214,12 @@ void Renderer::LoadShaders()
                 const void* permutationBinary = nullptr;
                 size_t      permutationSize   = 0;
                 if (!ShaderMake::FindPermutationInBlob(
-                        binary.data(), binary.size(),
+                        binary, binarySize,
                         rawConstants.data(), static_cast<uint32_t>(rawConstants.size()),
                         &permutationBinary, &permutationSize))
                 {
                     const std::string errorMsg = ShaderMake::FormatShaderNotFoundMessage(
-                        binary.data(), binary.size(),
+                        binary, binarySize,
                         rawConstants.data(), static_cast<uint32_t>(rawConstants.size()));
                     SDL_LOG_ASSERT_FAIL("Failed to find shader permutation in blob",
                         "Failed to find shader permutation in blob: %s\n%s",
@@ -229,7 +231,7 @@ void Renderer::LoadShaders()
             }
             else
             {
-                m_ShaderHandles[id] = m_RHI->m_NvrhiDevice->createShader(desc, binary.data(), binary.size());
+                m_ShaderHandles[id] = m_RHI->m_NvrhiDevice->createShader(desc, binary, binarySize);
             }
 
             if (!m_ShaderHandles[id])

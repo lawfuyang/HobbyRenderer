@@ -343,8 +343,7 @@ void Scene::LoadScene()
 	const std::filesystem::path sceneDir = sceneFilePath.parent_path();
 
 	
-	std::vector<srrhi::VertexQuantized> allVerticesQuantized;
-	std::vector<uint32_t> allIndices;
+	SceneCache::GeometryArrays geometry;
 
 	//SCOPED_TIMER("[Scene] LoadScene Total");
 
@@ -354,7 +353,8 @@ void Scene::LoadScene()
 	bool success = false;
 	if (bIsSceneJson)
 	{
-		success = SceneLoader::LoadJSONScene(*this, scenePath, allVerticesQuantized, allIndices);
+		success = SceneLoader::LoadJSONScene(*this, scenePath, geometry.m_OwnedVertices, geometry.m_OwnedIndices);
+		geometry.SetOwnedViews();
 	}
 	else
 	{
@@ -363,11 +363,11 @@ void Scene::LoadScene()
 		if (success)
 		{
 			// Load or cook mesh data (cache-aware)
-			success = SceneCache::LoadOrCookMeshData(sceneFilePath, *this, allVerticesQuantized, allIndices,
+			success = SceneCache::LoadOrCookMeshData(sceneFilePath, *this, geometry,
 				g_Renderer.m_ClusterBlobFile);
 				// A streamed (cluster-only) scene has no scene-wide geometry arrays; nothing that needs them can
 				// run for it, RT included.
-				m_bLegacyGeometryAbsent = success && allVerticesQuantized.empty() && allIndices.empty();
+				m_bLegacyGeometryAbsent = success && geometry.IsEmpty();
 		}
 	}
 
@@ -395,10 +395,10 @@ void Scene::LoadScene()
 			ommParams.m_MaxLevel = Config::Get().m_OmmMaxLevel;
 		if (Config::Get().m_OmmTargetEdge > 0.0f)
 			ommParams.m_TargetEdge = Config::Get().m_OmmTargetEdge;
-		BakeSceneOmm(*this, allVerticesQuantized, allIndices, ommParams);
+		BakeSceneOmm(*this, geometry.Vertices(), geometry.Indices(), ommParams);
 		BuildSceneOmm(*this);
 	}
-	SceneLoader::CreateAndUploadGpuBuffers(*this, allVerticesQuantized, allIndices);
+	SceneLoader::CreateAndUploadGpuBuffers(*this, geometry.Vertices(), geometry.Indices());
 	SceneLoader::CreateAndUploadLightBuffer(*this);
 	BuildAccelerationStructures();
 

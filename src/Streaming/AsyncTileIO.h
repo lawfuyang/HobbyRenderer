@@ -90,7 +90,9 @@ namespace nvfeedback
         struct CompletedRequest
         {
             TileRequest m_Request;
-            std::vector<uint8_t> m_TileData;  // extracted tile bytes
+            std::vector<uint8_t> m_TileData;  // repacked tile bytes when the tile rows are strided
+            const uint8_t* m_MappedTileData = nullptr;  // direct pointer into the mapped DDS for full-width tiles
+            size_t m_TileDataSize = 0;
         };
 
         void WorkerLoop();

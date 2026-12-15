@@ -43,8 +43,8 @@ namespace
     }
 }
 
-size_t BakeSceneOmm(Scene& scene, const std::vector<srrhi::VertexQuantized>& vertices,
-                    const std::vector<uint32_t>& indices, const OmmBakeParams& params)
+size_t BakeSceneOmm(Scene& scene, std::span<const srrhi::VertexQuantized> vertices,
+                    std::span<const uint32_t> indices, const OmmBakeParams& params)
 {
     SCOPED_TIMER("[OMM] BakeSceneOmm");
 
