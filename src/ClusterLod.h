@@ -102,14 +102,19 @@ namespace ClusterLod
 
     // Where one group's words live in the cooked mesh file. The arena blob is `GetBlobElements()` words, 16-byte
     // aligned: the group's clusters' triangles, then every cluster vertex's attributes (a VertexQuantized, six
-    // words each). On disk that blob is stored with its vertex run meshopt-encoded (see EncodeGroupBlob), so the
-    // record carries both the stored size and the size the arena reads back.
+    // words each). On disk that blob is stored twice: as the meshopt-encoded fallback record (EncodeGroupBlob)
+    // and as a GDeflate-compressed record for DirectStorage. Both records carry their own stored size, and
+    // m_RawByteSize is the size the arena reads back.
     struct GroupBlobRef
     {
-        uint64_t m_FileOffset = 0;    // byte offset into the cooked mesh file
-        uint32_t m_ByteSize = 0;      // bytes stored: the encoded vertex run plus the raw triangle words
-        uint32_t m_RawByteSize = 0;   // bytes the arena reads back, 16-byte aligned
+        uint64_t m_FileOffset = 0;       // meshopt record offset in the cooked mesh file
+        uint64_t m_DsFileOffset = 0;     // GDeflate record offset in the cooked mesh file
+        uint32_t m_ByteSize = 0;         // meshopt bytes: encoded vertex run plus raw triangle words
+        uint32_t m_DsCompressedSize = 0; // GDeflate bytes
+        uint32_t m_RawByteSize = 0;      // bytes the arena reads back, 16-byte aligned
+        uint32_t m_Reserved = 0;
     };
+    static_assert(sizeof(GroupBlobRef) == 32);
 
     // The stored blob is the arena blob with its vertex run meshopt-encoded:
     //     [triangle words: 4 B each][meshopt_encodeVertexBuffer of the 6-word VertexQuantized stream]

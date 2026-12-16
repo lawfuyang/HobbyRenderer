@@ -10,7 +10,9 @@ namespace
 using Microsoft::WRL::ComPtr;
 
 constexpr uint32_t kStatusCapacity = 64;
-constexpr size_t kFenceRingSize = 4;
+constexpr uint32_t kBatchSlotCount = 16;
+constexpr uint32_t kBatchHandleSlotMask = 0xFFu;
+static_assert(kBatchSlotCount < kBatchHandleSlotMask + 1, "batch slot index must fit the handle");
 
 void LogHResult(const char* operation, HRESULT hr)
 {
@@ -30,6 +32,7 @@ void LogCompressionSupport(IDStorageQueue2* queue, DSTORAGE_COMPRESSION_FORMAT f
 
 uint32_t LogQueueErrorRecords(IDStorageQueue1* queue, const char* queueName)
 {
+    SDL_assert(queue != nullptr);
     if (!queue)
         return 0;
 
@@ -52,6 +55,26 @@ uint32_t LogQueueErrorRecords(IDStorageQueue1* queue, const char* queueName)
     return record.FailureCount;
 }
 
+IDStorageCompressionCodec* GetGDeflateCodec()
+{
+    struct Holder
+    {
+        ComPtr<IDStorageCompressionCodec> m_Codec;
+        bool m_bTried = false;
+    };
+    static thread_local Holder s_Holder;
+
+    if (!s_Holder.m_bTried)
+    {
+        s_Holder.m_bTried = true;
+        const HRESULT hr = DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
+            IID_PPV_ARGS(s_Holder.m_Codec.ReleaseAndGetAddressOf()));
+        if (FAILED(hr))
+            LogHResult("DStorageCreateCompressionCodec(GDeflate)", hr);
+    }
+    return s_Holder.m_Codec.Get();
+}
+
 } // namespace
 
 struct DirectStorage::Impl
@@ -61,7 +84,17 @@ struct DirectStorage::Impl
     ComPtr<IDStorageQueue4> m_GpuQueue;
     ComPtr<IDStorageStatusArray> m_MetadataStatusArray;
     ComPtr<IDStorageStatusArray> m_GpuStatusArray;
-    std::array<ComPtr<ID3D12Fence>, kFenceRingSize> m_Fences;
+    ComPtr<ID3D12Fence> m_GraphicsFence;
+    std::array<ComPtr<ID3D12Fence>, kBatchSlotCount> m_BatchFences;
+    std::array<uint64_t, kBatchSlotCount> m_BatchFenceValues{};
+    std::array<uint32_t, kBatchSlotCount> m_BatchGenerations{};
+    std::array<uint32_t, kBatchSlotCount> m_BatchRequestCounts{};
+    std::array<bool, kBatchSlotCount> m_bBatchActive{};
+    std::unordered_map<uint32_t, ComPtr<IDStorageFile>> m_Files;
+    uint32_t m_NextFileHandle = 1;
+    uint32_t m_MaxBatchRequests = 0;
+    uint64_t m_GraphicsFenceValue = 0;
+    GraphicRHI* m_Rhi = nullptr;
     bool m_bInitialized = false;
 
     ~Impl()
@@ -69,14 +102,26 @@ struct DirectStorage::Impl
         Shutdown();
     }
 
+    bool CreateFence(GraphicRHI& rhi, ComPtr<ID3D12Fence>& outFence)
+    {
+        void* nativeFence = rhi.CreateNativeD3D12Fence(0);
+        SDL_assert(nativeFence != nullptr);
+        if (!nativeFence)
+            return false;
+        outFence.Attach(static_cast<ID3D12Fence*>(nativeFence));
+        return true;
+    }
+
     bool Initialize(GraphicRHI& rhi, uint32_t stagingMiB, uint32_t queueCapacity)
     {
         ID3D12Device* device = static_cast<ID3D12Device*>(rhi.GetNativeD3D12Device());
+        SDL_assert(device != nullptr);
         if (!device)
         {
             SDL_Log("[DirectStorage] RHI has no D3D12 device");
             return false;
         }
+        m_Rhi = &rhi;
 
         // Configuration must precede the first DStorageGetFactory call; zero-init selects the runtime defaults.
         DSTORAGE_CONFIGURATION2 configuration{};
@@ -126,25 +171,33 @@ struct DirectStorage::Impl
                     static_cast<uint32_t>(DSTORAGE_MAX_QUEUE_CAPACITY), capacity);
         }
 
-        if (!CreateQueue("HobbyRenderer CPU metadata", nullptr, capacity, m_MetadataQueue, m_MetadataStatusArray))
+        if (!CreateQueue("HobbyRenderer CPU metadata", nullptr, capacity, DSTORAGE_COMPRESSION_FORMAT_NONE, "NONE",
+                         m_MetadataQueue, m_MetadataStatusArray))
             return false;
-        if (!CreateQueue("HobbyRenderer GPU", device, capacity, m_GpuQueue, m_GpuStatusArray))
+        if (!CreateQueue("HobbyRenderer GPU", device, capacity, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, "GDEFLATE",
+                         m_GpuQueue, m_GpuStatusArray))
             return false;
 
-        for (ComPtr<ID3D12Fence>& fence : m_Fences)
+        if (!CreateFence(rhi, m_GraphicsFence))
         {
-            void* nativeFence = rhi.CreateNativeD3D12Fence(0);
-            if (!nativeFence)
+            SDL_Log("[DirectStorage] Graphics ordering fence creation failed");
+            return false;
+        }
+        for (ComPtr<ID3D12Fence>& fence : m_BatchFences)
+        {
+            if (!CreateFence(rhi, fence))
             {
                 SDL_Log("[DirectStorage] Completion fence creation failed");
                 return false;
             }
-            fence.Attach(static_cast<ID3D12Fence*>(nativeFence));
         }
-        SDL_Log("[DirectStorage] Completion fence ring: %zu fences", m_Fences.size());
+        SDL_Log("[DirectStorage] Completion fence ring: %u fences", kBatchSlotCount);
+
+        // A batch enqueues its requests plus one signal and one status entry; the queue's last slot is reserved.
+        m_MaxBatchRequests = capacity > 3 ? capacity - 3 : 0;
+        SDL_assert(m_MaxBatchRequests > 0);
 
         LogCompressionSupport(m_GpuQueue.Get(), DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, "GDeflate");
-        LogCompressionSupport(m_GpuQueue.Get(), DSTORAGE_COMPRESSION_FORMAT_ZSTD, "Zstd");
 
         m_bInitialized = true;
         SDL_Log("[DirectStorage] Initialized (SDK %u)", static_cast<uint32_t>(DSTORAGE_SDK_VERSION));
@@ -152,6 +205,7 @@ struct DirectStorage::Impl
     }
 
     bool CreateQueue(const char* name, ID3D12Device* device, uint32_t capacity,
+                     DSTORAGE_COMPRESSION_FORMAT format, const char* formatName,
                      ComPtr<IDStorageQueue4>& outQueue, ComPtr<IDStorageStatusArray>& outStatusArray)
     {
         DSTORAGE_QUEUE_DESC1 desc{};
@@ -160,7 +214,7 @@ struct DirectStorage::Impl
         desc.Priority = DSTORAGE_PRIORITY_NORMAL;
         desc.Name = name;
         desc.Device = device;
-        desc.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+        desc.CompressionFormat = format;
         desc.UsesGaclShuffleTransform = FALSE;
 
         HRESULT hr = m_Factory->CreateQueue1(&desc, IID_PPV_ARGS(outQueue.ReleaseAndGetAddressOf()));
@@ -177,15 +231,161 @@ struct DirectStorage::Impl
             return false;
         }
 
-        SDL_Log("[DirectStorage] Queue '%s' created: capacity %u, source FILE, format NONE, GACL off, device %s",
-                name, capacity, device ? "D3D12" : "none");
+        SDL_Log("[DirectStorage] Queue '%s' created: capacity %u, source FILE, format %s, GACL off, device %s",
+                name, capacity, formatName, device ? "D3D12" : "none");
         return true;
+    }
+
+    FileHandle OpenFile(const std::filesystem::path& path)
+    {
+        SDL_assert(m_Factory != nullptr);
+        if (!m_Factory)
+            return kInvalidFile;
+
+        ComPtr<IDStorageFile> file;
+        const HRESULT hr = m_Factory->OpenFile(path.c_str(), IID_PPV_ARGS(file.ReleaseAndGetAddressOf()));
+        if (FAILED(hr))
+        {
+            LogHResult("OpenFile", hr);
+            return kInvalidFile;
+        }
+
+        const uint32_t handle = m_NextFileHandle++;
+        m_Files.emplace(handle, std::move(file));
+        return handle;
+    }
+
+    void CloseFile(FileHandle fileHandle)
+    {
+        const auto it = m_Files.find(fileHandle);
+        if (it == m_Files.end())
+            return;
+        if (it->second)
+            it->second->Close();
+        m_Files.erase(it);
+    }
+
+    uint32_t SubmitBufferBatch(FileHandle fileHandle, void* destinationResource,
+                               std::span<const BufferRequest> requests)
+    {
+        SDL_assert(m_Rhi != nullptr);
+        if (!m_bInitialized || !m_Rhi || requests.empty() || destinationResource == nullptr)
+            return 0;
+        SDL_assert(requests.size() <= m_MaxBatchRequests);
+        if (requests.size() > m_MaxBatchRequests)
+            return 0;
+
+        const auto fileIt = m_Files.find(fileHandle);
+        SDL_assert(fileIt != m_Files.end());
+        if (fileIt == m_Files.end())
+            return 0;
+
+        uint32_t slot = kBatchSlotCount;
+        for (uint32_t i = 0; i < kBatchSlotCount; ++i)
+        {
+            if (!m_bBatchActive[i])
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == kBatchSlotCount)
+            return 0;
+
+        std::vector<DSTORAGE_REQUEST> dsRequests;
+        dsRequests.reserve(requests.size());
+        for (const BufferRequest& src : requests)
+        {
+            DSTORAGE_REQUEST request{};
+            request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+            request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+            request.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+            request.Source.File.Source = fileIt->second.Get();
+            request.Source.File.Offset = src.m_FileOffset;
+            request.Source.File.Size = src.m_CompressedSize;
+            request.Destination.Buffer.Resource = static_cast<ID3D12Resource*>(destinationResource);
+            request.Destination.Buffer.Offset = src.m_DestinationOffset;
+            request.Destination.Buffer.Size = src.m_UncompressedSize;
+            request.UncompressedSize = src.m_UncompressedSize;
+            dsRequests.push_back(request);
+        }
+
+        // DirectStorage writes on its own internal queue: wait for the graphics queue's prior readers of these
+        // arena blocks before overwriting them.
+        ++m_GraphicsFenceValue;
+        m_Rhi->QueueSignalNativeFence(m_GraphicsFence.Get(), m_GraphicsFenceValue);
+
+        m_GpuQueue->EnqueueRequests(dsRequests.data(), static_cast<UINT>(dsRequests.size()),
+            m_GraphicsFence.Get(), m_GraphicsFenceValue, DSTORAGE_ENQUEUE_REQUEST_FLAG_NONE);
+        ++m_BatchFenceValues[slot];
+        m_GpuQueue->EnqueueSignal(m_BatchFences[slot].Get(), m_BatchFenceValues[slot]);
+        m_GpuQueue->EnqueueStatus(m_GpuStatusArray.Get(), slot);
+        m_GpuQueue->Submit();
+
+        ++m_BatchGenerations[slot];
+        m_BatchRequestCounts[slot] = static_cast<uint32_t>(requests.size());
+        m_bBatchActive[slot] = true;
+        return (m_BatchGenerations[slot] << 8) | (slot + 1);
+    }
+
+    BatchState PollBatch(uint32_t batch)
+    {
+        if (batch == 0)
+            return BatchState::Invalid;
+        const uint32_t slot = (batch & kBatchHandleSlotMask) - 1u;
+        const uint32_t generation = batch >> 8;
+        if (slot >= kBatchSlotCount)
+        {
+            SDL_assert(false);
+            return BatchState::Invalid;
+        }
+        SDL_assert(m_bBatchActive[slot] && m_BatchGenerations[slot] == generation);
+        if (!m_bBatchActive[slot] || m_BatchGenerations[slot] != generation)
+            return BatchState::Invalid;
+
+        const HRESULT hr = m_GpuStatusArray->GetHResult(slot);
+        if (hr == E_PENDING)
+            return BatchState::Pending;
+        if (FAILED(hr))
+        {
+            SDL_Log("[DirectStorage] GPU buffer batch %u failed: 0x%08X (%u requests)", batch,
+                    static_cast<uint32_t>(hr), m_BatchRequestCounts[slot]);
+            LogQueueErrorRecords(m_GpuQueue.Get(), "HobbyRenderer GPU");
+            m_bBatchActive[slot] = false;
+            return BatchState::Failed;
+        }
+
+        SDL_assert(SUCCEEDED(hr));
+        m_Rhi->QueueWaitNativeFence(m_BatchFences[slot].Get(), m_BatchFenceValues[slot]);
+        m_bBatchActive[slot] = false;
+        return BatchState::Completed;
     }
 
     void Shutdown()
     {
         if (!m_Factory && !m_MetadataQueue && !m_GpuQueue)
             return;
+
+        for (uint32_t slot = 0; slot < kBatchSlotCount; ++slot)
+        {
+            if (!m_bBatchActive[slot] || !m_GpuStatusArray)
+                continue;
+            HRESULT hr = E_PENDING;
+            while ((hr = m_GpuStatusArray->GetHResult(slot)) == E_PENDING)
+                SDL_Delay(1);
+            if (FAILED(hr))
+                SDL_Log("[DirectStorage] GPU buffer batch %u failed during shutdown: 0x%08X", slot,
+                        static_cast<uint32_t>(hr));
+            m_bBatchActive[slot] = false;
+        }
+
+        for (auto& entry : m_Files)
+        {
+            if (entry.second)
+                entry.second->Close();
+        }
+        m_Files.clear();
 
         if (m_bInitialized)
         {
@@ -201,11 +401,13 @@ struct DirectStorage::Impl
 
         m_MetadataStatusArray.Reset();
         m_GpuStatusArray.Reset();
-        for (ComPtr<ID3D12Fence>& fence : m_Fences)
+        for (ComPtr<ID3D12Fence>& fence : m_BatchFences)
             fence.Reset();
+        m_GraphicsFence.Reset();
         m_MetadataQueue.Reset();
         m_GpuQueue.Reset();
         m_Factory.Reset();
+        m_Rhi = nullptr;
         m_bInitialized = false;
 
         SDL_Log("[DirectStorage] Shutdown complete");
@@ -241,4 +443,91 @@ void DirectStorage::Shutdown()
 bool DirectStorage::IsAvailable() const
 {
     return m_Impl != nullptr && m_Impl->m_bInitialized;
+}
+
+bool DirectStorage::CompressGDeflate(const void* rawData, size_t rawSize, std::vector<uint8_t>& outCompressed)
+{
+    SDL_assert(rawData != nullptr || rawSize == 0);
+    if (rawSize == 0)
+    {
+        outCompressed.clear();
+        return true;
+    }
+
+    IDStorageCompressionCodec* codec = GetGDeflateCodec();
+    if (!codec)
+        return false;
+
+    const size_t bound = codec->CompressBufferBound(rawSize);
+    if (bound == 0)
+    {
+        SDL_Log("[DirectStorage] GDeflate CompressBufferBound returned 0 for %zu bytes", rawSize);
+        return false;
+    }
+
+    outCompressed.resize(bound);
+    size_t compressedSize = 0;
+    const HRESULT hr = codec->CompressBuffer(rawData, rawSize, DSTORAGE_COMPRESSION_DEFAULT,
+                                             outCompressed.data(), outCompressed.size(), &compressedSize);
+    if (FAILED(hr))
+    {
+        LogHResult("IDStorageCompressionCodec::CompressBuffer", hr);
+        outCompressed.clear();
+        return false;
+    }
+    outCompressed.resize(compressedSize);
+    return true;
+}
+
+bool DirectStorage::DecompressGDeflate(const void* compressedData, size_t compressedSize, void* outRaw, size_t rawSize)
+{
+    SDL_assert(compressedData != nullptr || compressedSize == 0);
+    SDL_assert(outRaw != nullptr || rawSize == 0);
+    if (rawSize == 0)
+        return true;
+
+    IDStorageCompressionCodec* codec = GetGDeflateCodec();
+    if (!codec)
+        return false;
+
+    size_t uncompressedSize = 0;
+    const HRESULT hr = codec->DecompressBuffer(compressedData, compressedSize, outRaw, rawSize, &uncompressedSize);
+    if (FAILED(hr))
+    {
+        LogHResult("IDStorageCompressionCodec::DecompressBuffer", hr);
+        return false;
+    }
+    if (uncompressedSize != rawSize)
+    {
+        SDL_Log("[DirectStorage] GDeflate decompressed %zu bytes, expected %zu", uncompressedSize, rawSize);
+        return false;
+    }
+    return true;
+}
+
+DirectStorage::FileHandle DirectStorage::OpenFile(const std::filesystem::path& path)
+{
+    return m_Impl ? m_Impl->OpenFile(path) : kInvalidFile;
+}
+
+void DirectStorage::CloseFile(FileHandle file)
+{
+    if (m_Impl)
+        m_Impl->CloseFile(file);
+}
+
+uint32_t DirectStorage::GetMaxBatchRequests() const
+{
+    return m_Impl ? m_Impl->m_MaxBatchRequests : 0;
+}
+
+uint32_t DirectStorage::SubmitBufferBatch(FileHandle file, void* destinationResource,
+                                          std::span<const BufferRequest> requests)
+{
+    return m_Impl ? m_Impl->SubmitBufferBatch(file, destinationResource, requests) : 0;
+}
+
+DirectStorage::BatchState DirectStorage::PollBatch(uint32_t batch)
+{
+    return m_Impl ? m_Impl->PollBatch(batch) : BatchState::Invalid;
 }

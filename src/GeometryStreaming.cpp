@@ -42,7 +42,9 @@ nvrhi::BufferHandle GeometryStreaming::CreateArenaBuffer(uint32_t elements) cons
     nvrhi::BufferDesc desc;
     desc.byteSize = std::max<uint32_t>(elements * uint32_t(sizeof(uint32_t)), uint32_t(sizeof(uint32_t)));
     desc.structStride = sizeof(uint32_t);
-    desc.initialState = nvrhi::ResourceStates::ShaderResource;
+    // DirectStorage writes the arena on its own internal copy queue, so the buffer returns to COMMON between
+    // graphics command lists; the CPU-load fallback keeps the plain shader-resource state.
+    desc.initialState = m_bDirectStorage ? nvrhi::ResourceStates::Common : nvrhi::ResourceStates::ShaderResource;
     desc.keepInitialState = true;
     desc.debugName = "Scene_ClusterStreamData";
     return g_Renderer.m_RHI->m_NvrhiDevice->createBuffer(desc);
@@ -137,6 +139,52 @@ void GeometryStreaming::Initialize(nvrhi::ICommandList* cmd, ClusterLod::GpuData
         }
     }
 
+    m_bDirectStorage = false;
+    if (m_BlobFile && m_BlobFile->IsValid() && g_Renderer.m_DirectStorage.IsAvailable())
+    {
+        const uint64_t fileBytes = m_BlobFile->GetSize();
+        bool bRecordsValid = true;
+        for (uint32_t g = 0; g < m_GroupCount; ++g)
+        {
+            const ClusterLod::GroupBlobRef& ref = m_GroupFiles[g];
+            const uint64_t dsEnd = uint64_t(ref.m_DsFileOffset) + ref.m_DsCompressedSize;
+            SDL_assert(ref.m_DsCompressedSize != 0 && dsEnd <= fileBytes);
+            if (ref.m_DsCompressedSize == 0 || dsEnd > fileBytes)
+            {
+                SDL_Log("[ClusterLod] geometry streaming: group %u has no usable DirectStorage record at %llu; "
+                        "using CPU loads", g, static_cast<unsigned long long>(ref.m_DsFileOffset));
+                bRecordsValid = false;
+                break;
+            }
+        }
+        if (bRecordsValid)
+        {
+            m_BlobFileHandle = g_Renderer.m_DirectStorage.OpenFile(std::filesystem::path(blobPath));
+            if (m_BlobFileHandle == DirectStorage::kInvalidFile)
+            {
+                SDL_Log("[ClusterLod] geometry streaming: DirectStorage could not open %s; using CPU loads",
+                    blobPath.c_str());
+            }
+            else
+            {
+                m_MaxBatchRequests = g_Renderer.m_DirectStorage.GetMaxBatchRequests();
+                SDL_assert(m_MaxBatchRequests > 0);
+                if (m_MaxBatchRequests == 0)
+                {
+                    g_Renderer.m_DirectStorage.CloseFile(m_BlobFileHandle);
+                    m_BlobFileHandle = DirectStorage::kInvalidFile;
+                }
+                else
+                {
+                    m_bDirectStorage = true;
+                    m_RequestScratch.reserve(m_MaxBatchRequests);
+                    m_QueuedLoads.reserve(kMaxPendingLoads);
+                    m_PendingBatches.reserve(16);
+                }
+            }
+        }
+    }
+
     // The geometry slices are the per-MeshData group ranges the discrete-LOD levels are derived per geometry.
     m_Geometries.clear();
     m_Geometries.reserve(data.m_Geometry.size());
@@ -218,7 +266,7 @@ void GeometryStreaming::Initialize(nvrhi::ICommandList* cmd, ClusterLod::GpuData
     UpdateDiscreteLevels(cmd);
 
     SDL_Log("[ClusterLod] geometry streaming: %u groups, %.2f MB of blobs (largest %.1f KB), arena %.2f MB of a "
-            "%llu MB budget, age threshold %u, blob file %s (%.2f MB), load budget %llu MB/frame",
+            "%llu MB budget, age threshold %u, blob file %s (%.2f MB), load budget %llu MB/frame, loads %s",
         m_GroupCount, double(m_TotalElements * sizeof(uint32_t)) / (1024.0 * 1024.0),
         double(maxBlobElements * sizeof(uint32_t)) / 1024.0,
         double(m_ArenaElements * sizeof(uint32_t)) / (1024.0 * 1024.0),
@@ -226,7 +274,8 @@ void GeometryStreaming::Initialize(nvrhi::ICommandList* cmd, ClusterLod::GpuData
         Config::Get().m_ClusterStreamAgeThreshold,
         (m_BlobFile && m_BlobFile->IsValid()) ? "mapped" : "MISSING",
         double(m_Stats.m_BlobFileBytes) / (1024.0 * 1024.0),
-        static_cast<unsigned long long>(m_Stats.m_LoadBudgetBytes / (1024ull * 1024ull)));
+        static_cast<unsigned long long>(m_Stats.m_LoadBudgetBytes / (1024ull * 1024ull)),
+        m_bDirectStorage ? "DirectStorage" : "CPU");
 }
 
 void GeometryStreaming::BuildInitialResidency(nvrhi::ICommandList* cmd)
@@ -252,6 +301,8 @@ void GeometryStreaming::BuildInitialResidency(nvrhi::ICommandList* cmd)
 
     TrimToCapacity();
     Pack(cmd);
+    if (m_bDirectStorage)
+        CompleteInitialLoads(cmd);
 
     uint32_t residentGroups = 0;
     for (const Residency& residency : m_Residency)
@@ -299,6 +350,7 @@ void GeometryStreaming::TrimToCapacity()
 
 void GeometryStreaming::Pack(nvrhi::ICommandList* cmd)
 {
+    SDL_assert(m_QueuedLoads.empty() && m_PendingBatches.empty());
     std::vector<srrhi::ClusterGroupState> states(std::max<uint32_t>(m_GroupCount, 1));
 
     // An address of zero is a valid arena offset, so a default-initialised table would claim every group is
@@ -311,6 +363,7 @@ void GeometryStreaming::Pack(nvrhi::ICommandList* cmd)
 
     m_FreeBlocks.clear();
     m_ActiveGroups.clear();
+    m_QueuedLoads.clear();
     m_StreamData = CreateArenaBuffer(m_ArenaElements);
 
     uint32_t cursor = 0;
@@ -326,6 +379,14 @@ void GeometryStreaming::Pack(nvrhi::ICommandList* cmd)
         {
             // Only reachable with a budget smaller than one blob; TrimToCapacity should have removed it.
             MarkUnresident(g);
+            continue;
+        }
+
+        if (m_bDirectStorage)
+        {
+            MarkPending(g, cursor, elements);
+            m_QueuedLoads.push_back(g);
+            cursor += elements;
             continue;
         }
 
@@ -380,9 +441,14 @@ void GeometryStreaming::Resize(nvrhi::ICommandList* cmd)
     if (capacity == m_ArenaElements)
         return;
 
+    if (m_bDirectStorage)
+        DrainDirectStorage();
+
     m_ArenaElements = capacity;
     TrimToCapacity();
     Pack(cmd);
+    if (m_bDirectStorage)
+        CompleteInitialLoads(cmd);
 
     SDL_Log("[ClusterLod] geometry streaming: budget changed, arena %.2f MB, %u groups kept",
         double(m_ArenaElements * sizeof(uint32_t)) / (1024.0 * 1024.0), uint32_t(m_ActiveGroups.size()));
@@ -390,6 +456,18 @@ void GeometryStreaming::Resize(nvrhi::ICommandList* cmd)
 
 void GeometryStreaming::Shutdown()
 {
+    if (m_bDirectStorage)
+    {
+        DrainDirectStorage();
+        g_Renderer.m_DirectStorage.CloseFile(m_BlobFileHandle);
+        m_BlobFileHandle = DirectStorage::kInvalidFile;
+    }
+    m_bDirectStorage = false;
+    m_MaxBatchRequests = 0;
+    m_QueuedLoads.clear();
+    m_PendingBatches.clear();
+    m_RequestScratch.clear();
+
     for (ReadbackSlot& slot : m_Slots)
     {
         slot.m_Staging = nullptr;
@@ -486,24 +564,45 @@ void GeometryStreaming::Free(uint32_t offset, uint32_t elements)
 
 void GeometryStreaming::MarkResident(uint32_t groupIndex)
 {
-    SDL_assert(!m_Residency[groupIndex].m_bResident);
+    SDL_assert(!m_Residency[groupIndex].m_bResident && !m_Residency[groupIndex].m_bPending);
     m_Residency[groupIndex].m_Elements = m_GroupBlobs[groupIndex].GetBlobElements();
     m_Residency[groupIndex].m_bResident = true;
 }
 
 void GeometryStreaming::MarkResident(uint32_t groupIndex, uint32_t offset, uint32_t elements)
 {
-    SDL_assert(!m_Residency[groupIndex].m_bResident);
+    SDL_assert(!m_Residency[groupIndex].m_bResident && !m_Residency[groupIndex].m_bPending);
     m_Residency[groupIndex].m_Offset = offset;
     m_Residency[groupIndex].m_Elements = elements;
     m_Residency[groupIndex].m_bResident = true;
     m_ActiveGroups.push_back(groupIndex);
 }
 
+void GeometryStreaming::MarkPending(uint32_t groupIndex, uint32_t offset, uint32_t elements)
+{
+    SDL_assert(!m_Residency[groupIndex].m_bPending);
+    m_Residency[groupIndex].m_Offset = offset;
+    m_Residency[groupIndex].m_Elements = elements;
+    m_Residency[groupIndex].m_bResident = false;
+    m_Residency[groupIndex].m_bPending = true;
+}
+
+void GeometryStreaming::DropPending(uint32_t groupIndex)
+{
+    Residency& residency = m_Residency[groupIndex];
+    SDL_assert(residency.m_bPending && !residency.m_bResident);
+    Free(residency.m_Offset, residency.m_Elements);
+    residency.m_Offset = 0;
+    residency.m_Elements = 0;
+    residency.m_bPending = false;
+}
+
 void GeometryStreaming::MarkUnresident(uint32_t groupIndex)
 {
     SDL_assert(m_Residency[groupIndex].m_bResident);
     m_Residency[groupIndex].m_bResident = false;
+    m_Residency[groupIndex].m_bPending = false;
+    m_Residency[groupIndex].m_Offset = 0;
     m_Residency[groupIndex].m_Elements = 0;
 
     // The list is only read by the age filter, so the swap-with-last removal can run on the host where there is no
@@ -596,12 +695,18 @@ void GeometryStreaming::ApplyLoads(std::vector<srrhi::ClusterStreamPatch>& patch
     const uint64_t budget = Config::Get().m_ClusterLoadBytesPerFrame;
     uint64_t bytesThisFrame = 0;
     uint32_t loadsThisFrame = 0;
+    uint32_t queuedLoads = uint32_t(m_QueuedLoads.size());
     for (uint32_t groupIndex : m_PendingLoads)
     {
         if (loadsThisFrame >= kMaxLoadsPerFrame)
             break;
-        if (groupIndex >= m_GroupCount || m_Residency[groupIndex].m_bResident)
+        if (groupIndex >= m_GroupCount)
             continue;
+        const Residency& existing = m_Residency[groupIndex];
+        if (existing.m_bResident || existing.m_bPending)
+            continue;
+        if (m_bDirectStorage && uint64_t(queuedLoads) + InFlightLoadCount() >= kMaxPendingLoads)
+            break;
 
         const uint32_t elements = m_GroupBlobs[groupIndex].GetBlobElements();
         const uint64_t blobBytes = uint64_t(elements) * sizeof(uint32_t);
@@ -620,21 +725,182 @@ void GeometryStreaming::ApplyLoads(std::vector<srrhi::ClusterStreamPatch>& patch
             continue;
         }
 
-        MarkResident(groupIndex, offset, elements);
-        m_LoadedThisFrame.push_back(groupIndex);
         loadsThisFrame++;
         bytesThisFrame += blobBytes;
-        m_Stats.m_LoadedThisFrame++;
 
-        patches.push_back(srrhi::ClusterStreamPatch{ groupIndex, offset });
+        if (m_bDirectStorage)
+        {
+            MarkPending(groupIndex, offset, elements);
+            m_QueuedLoads.push_back(groupIndex);
+            queuedLoads++;
+        }
+        else
+        {
+            MarkResident(groupIndex, offset, elements);
+            m_LoadedThisFrame.push_back(groupIndex);
+            m_Stats.m_LoadedThisFrame++;
+            patches.push_back(srrhi::ClusterStreamPatch{ groupIndex, offset });
+        }
     }
     m_PendingLoads.clear();
     m_Stats.m_LoadBytesThisFrame = bytesThisFrame;
 }
 
+uint32_t GeometryStreaming::InFlightLoadCount() const
+{
+    uint32_t count = 0;
+    for (const PendingBatch& batch : m_PendingBatches)
+        count += uint32_t(batch.m_Groups.size());
+    return count;
+}
+
+void GeometryStreaming::SubmitQueuedLoads()
+{
+    if (!m_bDirectStorage || m_QueuedLoads.empty())
+        return;
+
+    SDL_assert(m_MaxBatchRequests > 0 && m_BlobFileHandle != DirectStorage::kInvalidFile);
+    void* destinationResource = m_StreamData
+        ? m_StreamData->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource).pointer
+        : nullptr;
+    SDL_assert(destinationResource != nullptr);
+    if (!destinationResource)
+        return;
+
+    while (!m_QueuedLoads.empty())
+    {
+        const uint32_t inFlight = InFlightLoadCount();
+        if (inFlight >= kMaxPendingLoads)
+            break;
+
+        const uint32_t maxGroups = std::min(m_MaxBatchRequests, kMaxPendingLoads - inFlight);
+        const uint32_t count = std::min<uint32_t>(maxGroups, uint32_t(m_QueuedLoads.size()));
+        if (count == 0)
+            break;
+
+        m_RequestScratch.clear();
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint32_t groupIndex = m_QueuedLoads[i];
+            const Residency& residency = m_Residency[groupIndex];
+            const ClusterLod::GroupBlobRef& ref = m_GroupFiles[groupIndex];
+            SDL_assert(residency.m_bPending && !residency.m_bResident);
+            SDL_assert(ref.m_DsCompressedSize > 0 &&
+                ref.m_RawByteSize == uint64_t(residency.m_Elements) * sizeof(uint32_t));
+
+            DirectStorage::BufferRequest request;
+            request.m_FileOffset = ref.m_DsFileOffset;
+            request.m_CompressedSize = ref.m_DsCompressedSize;
+            request.m_UncompressedSize = ref.m_RawByteSize;
+            request.m_DestinationOffset = uint64_t(residency.m_Offset) * sizeof(uint32_t);
+            m_RequestScratch.push_back(request);
+        }
+
+        const uint32_t batchId = g_Renderer.m_DirectStorage.SubmitBufferBatch(
+            m_BlobFileHandle, destinationResource,
+            std::span<const DirectStorage::BufferRequest>(m_RequestScratch.data(), m_RequestScratch.size()));
+        if (batchId == 0)
+            break;
+
+        PendingBatch batch;
+        batch.m_BatchId = batchId;
+        batch.m_Groups.assign(m_QueuedLoads.begin(), m_QueuedLoads.begin() + count);
+        m_PendingBatches.push_back(std::move(batch));
+        m_QueuedLoads.erase(m_QueuedLoads.begin(), m_QueuedLoads.begin() + count);
+    }
+}
+
+void GeometryStreaming::PollPendingBatches()
+{
+    if (!m_bDirectStorage || m_PendingBatches.empty())
+        return;
+
+    size_t keepCount = 0;
+    for (size_t i = 0; i < m_PendingBatches.size(); ++i)
+    {
+        PendingBatch& batch = m_PendingBatches[i];
+        const DirectStorage::BatchState state = g_Renderer.m_DirectStorage.PollBatch(batch.m_BatchId);
+        if (state == DirectStorage::BatchState::Pending)
+        {
+            if (keepCount != i)
+                m_PendingBatches[keepCount] = std::move(batch);
+            ++keepCount;
+            continue;
+        }
+
+        if (state == DirectStorage::BatchState::Completed)
+        {
+            for (uint32_t groupIndex : batch.m_Groups)
+            {
+                Residency& residency = m_Residency[groupIndex];
+                SDL_assert(residency.m_bPending && !residency.m_bResident);
+                residency.m_bPending = false;
+                residency.m_bResident = true;
+                m_ActiveGroups.push_back(groupIndex);
+                m_LoadedThisFrame.push_back(groupIndex);
+                m_Stats.m_LoadedThisFrame++;
+            }
+        }
+        else
+        {
+            SDL_Log("[ClusterLod] geometry streaming: DirectStorage batch %u failed (%u groups); re-requesting",
+                batch.m_BatchId, uint32_t(batch.m_Groups.size()));
+            for (uint32_t groupIndex : batch.m_Groups)
+            {
+                if (m_Residency[groupIndex].m_bPending)
+                {
+                    DropPending(groupIndex);
+                    m_Stats.m_DroppedLoads++;
+                }
+            }
+        }
+    }
+    m_PendingBatches.resize(keepCount);
+}
+
+void GeometryStreaming::DrainDirectStorage()
+{
+    if (!m_bDirectStorage)
+        return;
+
+    while (!m_QueuedLoads.empty() || !m_PendingBatches.empty())
+    {
+        SubmitQueuedLoads();
+        PollPendingBatches();
+        if (!m_QueuedLoads.empty() || !m_PendingBatches.empty())
+            SDL_Delay(0);
+    }
+    m_LoadedThisFrame.clear();
+}
+
+void GeometryStreaming::CompleteInitialLoads(nvrhi::ICommandList* cmd)
+{
+    SDL_assert(m_bDirectStorage && cmd != nullptr);
+    DrainDirectStorage();
+
+    std::vector<srrhi::ClusterGroupState> states(std::max<uint32_t>(m_GroupCount, 1));
+    for (srrhi::ClusterGroupState& state : states)
+    {
+        state.m_Address = srrhi::ClusterStream::kInvalidAddressStart;
+        state.m_Age = 0;
+    }
+    for (uint32_t groupIndex = 0; groupIndex < m_GroupCount; ++groupIndex)
+    {
+        if (m_Residency[groupIndex].m_bResident)
+            states[groupIndex].m_Address = m_Residency[groupIndex].m_Offset;
+    }
+
+    if (m_GroupCount != 0)
+        cmd->writeBuffer(m_GroupStates, states.data(), size_t(m_GroupCount) * sizeof(srrhi::ClusterGroupState), 0);
+
+    m_LoadedThisFrame.clear();
+    m_bForceActiveListUpload = true;
+}
+
 void GeometryStreaming::DispatchPatches(nvrhi::ICommandList* cmd, uint32_t unloadCount)
 {
     SDL_assert(!m_Patches.empty());
+    SDL_assert(m_Patches.size() <= kMaxPatches);
 
     cmd->writeBuffer(m_PatchList, m_Patches.data(), m_Patches.size() * sizeof(srrhi::ClusterStreamPatch), 0);
 
@@ -763,17 +1029,36 @@ void GeometryStreaming::PreRender(nvrhi::ICommandList* cmd)
     m_Patches.clear();
     m_LoadedThisFrame.clear();
 
+    if (m_bDirectStorage)
+        PollPendingBatches();
+
     ApplyUnloads(m_Patches);
     const size_t unloadPatchCount = m_Patches.size();
     ApplyLoads(m_Patches);
+
+    if (m_bDirectStorage)
+    {
+        for (uint32_t groupIndex : m_LoadedThisFrame)
+        {
+            const Residency& residency = m_Residency[groupIndex];
+            SDL_assert(residency.m_bResident);
+            m_Patches.push_back(srrhi::ClusterStreamPatch{ groupIndex, residency.m_Offset });
+        }
+        SubmitQueuedLoads();
+    }
 
     // Patch first: the address table is what the next traversal reads, and the uploads below must not land in a
     // block whose previous owner is still in the table.
     if (!m_Patches.empty())
         DispatchPatches(cmd, uint32_t(unloadPatchCount));
 
-    UploadLoadedBlobs(cmd);
+    if (!m_bDirectStorage)
+        UploadLoadedBlobs(cmd);
+    else
+        m_LoadedThisFrame.clear();
+
     UploadActiveGroups(cmd);
+    UpdateDiscreteLevels(cmd);
 
     DispatchAgeFilter(cmd);
 

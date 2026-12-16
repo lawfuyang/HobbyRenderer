@@ -22,13 +22,13 @@ namespace SceneCache
     // var     var    VerticesQ: [count:uint64_t][srrhi::VertexQuantized * count]
     // var     var    Indices:   [count:uint64_t][uint32_t * count]
     // var     8      Group blobs: [count:uint64_t][ClusterLod::GroupBlobRef * count]
-    // var     var    Blob data:  padded to the next 4 KiB; one blob per group, in the order BuildGpuData
-    //                            flattens groups (mesh, primitive, group). Each blob is the arena layout (the
-    //                            group's triangle words, then six words of VertexQuantized per cluster vertex)
-    //                            with the vertex run meshopt-encoded, so the file is smaller than the arena
-    //                            copy; the record carries both sizes. Inserting the table here keeps the
-    //                            per-primitive records small: a loaded scene streams the words from this
-    //                            section instead of holding them in system RAM.
+    // var     var    Blob data:  padded to the next 4 KiB; one group record per group, in the order
+    //                            BuildGpuData flattens groups (mesh, primitive, group). Each group record
+    //                            is the meshopt-encoded blob immediately followed by the GDeflate-compressed
+    //                            blob of the same arena layout (triangles then six words of VertexQuantized
+    //                            per cluster vertex); the ref carries both absolute offsets and sizes. Inserting
+    //                            the table here keeps the per-primitive records small: a loaded scene streams
+    //                            the words from this section instead of holding them in system RAM.
     // ─────────────────────────────────────────────────────────────────────────────
 
     // Magic: "RLFY" = 0x59464C52
@@ -50,7 +50,9 @@ namespace SceneCache
     // 12: the meshlet arrays and MeshData's meshlet offsets/counts are gone (the cluster path is the only geometry
     //     source), so the MeshData layout changed and three sections left the file.
     // 13: the header no longer carries a "clusters cooked" flag; every cook builds the DAG.
-    constexpr uint32_t kCookedMeshVersion = 13;
+    // 14: every group blob also carries a GDeflate-compressed copy for DirectStorage, with its offset and size
+    //     in GroupBlobRef; the meshopt record remains for the non-DirectStorage path.
+    constexpr uint32_t kCookedMeshVersion = 14;
 
     // ── Streamed import: one part file per primitive ──────────────────────────
     //
@@ -65,7 +67,7 @@ namespace SceneCache
     //   4   4   Version: uint32_t
     //   8   ..  CookedPartHeader fields
     //   var     Cluster metadata: ClusterLod::WriteToStream(PrimitiveClusters)
-    //   var     Group blob table: [count:uint32_t][ClusterLod::GroupBlobRef * count], offsets relative to the
+    //   var     Group blob taeach group's meshopt record followed by its GDeflate recordhe
     //           blob region below
     //   var     Blob region: the group blobs in the cooked cache's stored form (vertex run meshopt-encoded)
     struct CookedPartHeader
@@ -86,7 +88,7 @@ namespace SceneCache
         float    m_Center[3] = {};
         float    m_Radius = 0.0f;
         uint64_t m_ClusterBytes = 0;   // metadata section, from the header to the blob table
-        uint64_t m_BlobBytes = 0;      // blob region size
+        uint64_t m_BlobBytes = 0;      // blob region size (meshopt + GDeflate records)
         uint32_t m_GroupCount = 0;
     };
 
@@ -94,7 +96,8 @@ namespace SceneCache
     // 2: the cooked triangle range is recorded, so a changed --split-primitive-tris invalidates earlier parts.
     // 3: the part's cluster record carries the +-1 lod overlap table.
     // 4: the part's group blobs store their vertex run meshopt-encoded.
-    constexpr uint32_t kCookedPartVersion = 4;
+    // 5: each group blob also carries its GDeflate record for DirectStorage (GroupBlobRef v2).
+    constexpr uint32_t kCookedPartVersion = 5;
 
     // `<cachePath>.parts/<mesh>_<primitive>.part`
     std::filesystem::path GetPartPath(const std::filesystem::path& cachePath, uint32_t meshIndex, uint32_t primitiveIndex);

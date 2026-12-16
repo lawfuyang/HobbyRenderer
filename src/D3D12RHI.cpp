@@ -53,6 +53,28 @@ public:
         return fence.Detach();
     }
 
+    void QueueSignalNativeFence(void* nativeFence, uint64_t value) override
+    {
+        SDL_assert(nativeFence != nullptr);
+        if (!nativeFence)
+            return;
+        const HRESULT hr = m_CommandQueue->Signal(static_cast<ID3D12Fence*>(nativeFence), value);
+        if (FAILED(hr))
+            SDL_LOG_ASSERT_FAIL("ID3D12CommandQueue::Signal failed", "[D3D12RHI] Queue Signal failed: 0x%08X",
+                                static_cast<uint32_t>(hr));
+    }
+
+    void QueueWaitNativeFence(void* nativeFence, uint64_t value) override
+    {
+        SDL_assert(nativeFence != nullptr);
+        if (!nativeFence)
+            return;
+        const HRESULT hr = m_CommandQueue->Wait(static_cast<ID3D12Fence*>(nativeFence), value);
+        if (FAILED(hr))
+            SDL_LOG_ASSERT_FAIL("ID3D12CommandQueue::Wait failed", "[D3D12RHI] Queue Wait failed: 0x%08X",
+                                static_cast<uint32_t>(hr));
+    }
+
     void Initialize(SDL_Window* window) override
     {
         m_Window = window;

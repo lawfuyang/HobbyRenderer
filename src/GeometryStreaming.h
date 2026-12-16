@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ClusterLodGpu.h"
+#include "DirectStorage.h"
 #include "Utilities.h"
 
 // Geometry streaming (docs/cluster-lod-implementation-plan.md phase 5).
@@ -42,11 +43,14 @@ public:
     static constexpr uint32_t kLoadListCapacity = 2048;
     static constexpr uint32_t kUnloadListCapacity = 2048;
 
-    static constexpr uint32_t kMaxPatches = kMaxLoadsPerFrame + kMaxUnloadsPerFrame;
-
     // A request is consumed on the first frame its event has completed. The slots pipeline several frames of
     // requests, so a high per-frame byte budget is not throttled by a single readback.
     static constexpr uint32_t kReadbackSlots = 8;
+
+    // DirectStorage loads may complete several frames after they were queued. Capping the number of groups in
+    // flight keeps the completed-load patches bounded by the device patch list.
+    static constexpr uint32_t kMaxPendingLoads = kMaxLoadsPerFrame * 4;
+    static constexpr uint32_t kMaxPatches = kMaxUnloadsPerFrame * kReadbackSlots + kMaxPendingLoads;
 
     struct Stats
     {
@@ -115,6 +119,13 @@ private:
         uint32_t m_Offset = 0;    // arena element offset
         uint32_t m_Elements = 0;  // blob size in elements
         bool m_bResident = false;
+        bool m_bPending = false;  // block reserved; DirectStorage writes it before it becomes resident
+    };
+
+    struct PendingBatch
+    {
+        uint32_t m_BatchId = 0;
+        std::vector<uint32_t> m_Groups;
     };
 
     struct FreeBlock
@@ -149,6 +160,11 @@ private:
     void TrimToCapacity();
     // Rebuilds the arena and the residency table from the groups that are marked resident, and uploads both.
     void Pack(nvrhi::ICommandList* cmd);
+    void SubmitQueuedLoads();
+    void PollPendingBatches();
+    void CompleteInitialLoads(nvrhi::ICommandList* cmd);
+    void DrainDirectStorage();
+    uint32_t InFlightLoadCount() const;
     // Rebuilds the arena at (at most) the current budget, dropping resident groups that no longer fit and
     // re-addressing the rest. Publishes the whole state table, so no patch pass is needed.
     void Resize(nvrhi::ICommandList* cmd);
@@ -162,6 +178,8 @@ private:
     // Marks a group resident with no arena address yet; the next Resize/Pack assigns one.
     void MarkResident(uint32_t groupIndex);
     void MarkResident(uint32_t groupIndex, uint32_t offset, uint32_t elements);
+    void MarkPending(uint32_t groupIndex, uint32_t offset, uint32_t elements);
+    void DropPending(uint32_t groupIndex);
     void MarkUnresident(uint32_t groupIndex);
 
     uint32_t Allocate(uint32_t elements);
@@ -172,6 +190,14 @@ private:
     // The bytes of one group's arena blob, or nullptr when the mapping is unusable. A blob stored compressed is
     // decoded into m_BlobScratch first, so the pointer is only valid until the next call.
     const uint8_t* GetGroupBlob(uint32_t groupIndex, uint32_t& outByteSize);
+
+    // DirectStorage path: compressed blobs are written straight into m_StreamData by the GPU queue.
+    bool m_bDirectStorage = false;
+    DirectStorage::FileHandle m_BlobFileHandle = DirectStorage::kInvalidFile;
+    uint32_t m_MaxBatchRequests = 0;
+    std::vector<uint32_t> m_QueuedLoads;                 // reserved groups waiting for a batch slot
+    std::vector<PendingBatch> m_PendingBatches;          // submitted batches not yet completed
+    std::vector<DirectStorage::BufferRequest> m_RequestScratch;
 
     uint32_t m_FrameIndex = 0;
     uint32_t m_GroupCount = 0;

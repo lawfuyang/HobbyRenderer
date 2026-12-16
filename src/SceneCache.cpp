@@ -1,4 +1,5 @@
 #include "SceneCache.h"
+#include "DirectStorage.h"
 #include "SceneLoader.h"
 #include "Utilities.h"
 
@@ -40,6 +41,18 @@ namespace
             counts.m_Vertices += cluster.GetVertexCount();
         }
         return counts;
+    }
+
+    bool CompressGroupGDeflate(const std::vector<uint32_t>& words, uint32_t rawBytes,
+                               std::vector<uint8_t>& rawScratch, std::vector<uint8_t>& outCompressed)
+    {
+        SDL_assert(words.size() * sizeof(uint32_t) <= rawBytes);
+        if (words.size() * sizeof(uint32_t) > rawBytes)
+            return false;
+        rawScratch.assign(rawBytes, 0);
+        if (!words.empty())
+            std::memcpy(rawScratch.data(), words.data(), words.size() * sizeof(uint32_t));
+        return DirectStorage::CompressGDeflate(rawScratch.data(), rawScratch.size(), outCompressed);
     }
     void WriteZeroBytes(std::ostream& os, uint64_t count)
     {
@@ -208,10 +221,13 @@ bool SaveCookedMesh(
         }
     }
 
-    // The blob stored for a group is its arena blob with the vertex run meshopt-encoded, so its size is only
-    // known once it has been encoded: the table comes from one pass over the groups and the data from a second.
+    // The blob stored for a group is its arena blob with the vertex run meshopt-encoded, plus a GDeflate copy
+    // for DirectStorage: both sizes are only known once encoded, so the table comes from one pass and the data
+    // from a second.
     std::vector<uint32_t> words;
     std::vector<uint8_t> stored;
+    std::vector<uint8_t> dsStored;
+    std::vector<uint8_t> rawScratch;
     auto packGroup = [&words](const GroupSource& source)
     {
         words.clear();
@@ -246,6 +262,8 @@ bool SaveCookedMesh(
     outBlobs.m_Groups.clear();
     outBlobs.m_Groups.reserve(groupSources.size());
     uint64_t blobBytes = 0;
+    uint64_t meshoptBytes = 0;
+    uint64_t dsBytes = 0;
     uint64_t rawBytes  = 0;
     for (const GroupSource& source : groupSources)
     {
@@ -258,10 +276,19 @@ bool SaveCookedMesh(
         }
 
         ClusterLod::GroupBlobRef ref;
-        ref.m_FileOffset  = blobBytes;
-        ref.m_ByteSize    = uint32_t(stored.size());
-        ref.m_RawByteSize = ClusterLod::GroupBlobRawBytes(counts.m_Triangles, counts.m_Vertices);
-        blobBytes += ref.m_ByteSize;
+        ref.m_FileOffset      = blobBytes;
+        ref.m_ByteSize        = uint32_t(stored.size());
+        ref.m_RawByteSize     = ClusterLod::GroupBlobRawBytes(counts.m_Triangles, counts.m_Vertices);
+        if (!CompressGroupGDeflate(words, ref.m_RawByteSize, rawScratch, dsStored))
+        {
+            SDL_Log("[SceneCache] Failed to compress a group blob while saving cache: %s", cachePath.string().c_str());
+            return false;
+        }
+        ref.m_DsFileOffset     = blobBytes + ref.m_ByteSize;
+        ref.m_DsCompressedSize = uint32_t(dsStored.size());
+        blobBytes += ref.m_ByteSize + ref.m_DsCompressedSize;
+        meshoptBytes += ref.m_ByteSize;
+        dsBytes += ref.m_DsCompressedSize;
         rawBytes += ref.m_RawByteSize;
         outBlobs.m_Groups.push_back(ref);
     }
@@ -269,7 +296,10 @@ bool SaveCookedMesh(
     const uint64_t tableBytes   = sizeof(uint64_t) + uint64_t(outBlobs.m_Groups.size()) * sizeof(ClusterLod::GroupBlobRef);
     const uint64_t sectionStart = (uint64_t(os.tellp()) + tableBytes + 4095u) & ~uint64_t(4095);
     for (ClusterLod::GroupBlobRef& ref : outBlobs.m_Groups)
-        ref.m_FileOffset += sectionStart;   // absolute from now on, which is what the reader hands out
+    {
+        ref.m_FileOffset += sectionStart;     // absolute from now on, which is what the reader hands out
+        ref.m_DsFileOffset += sectionStart;
+    }
 
     WritePOD(os, uint64_t(outBlobs.m_Groups.size()));
     for (const ClusterLod::GroupBlobRef& ref : outBlobs.m_Groups)
@@ -287,6 +317,13 @@ bool SaveCookedMesh(
         }
         SDL_assert(stored.size() == outBlobs.m_Groups[i].m_ByteSize);
         os.write(reinterpret_cast<const char*>(stored.data()), std::streamsize(stored.size()));
+        if (!CompressGroupGDeflate(words, outBlobs.m_Groups[i].m_RawByteSize, rawScratch, dsStored))
+        {
+            SDL_Log("[SceneCache] Failed to compress a group blob while saving cache: %s", cachePath.string().c_str());
+            return false;
+        }
+        SDL_assert(dsStored.size() == outBlobs.m_Groups[i].m_DsCompressedSize);
+        os.write(reinterpret_cast<const char*>(dsStored.data()), std::streamsize(dsStored.size()));
     }
 
     outBlobs.m_Path = cachePath;
@@ -301,13 +338,14 @@ bool SaveCookedMesh(
 
     if (rawBytes != 0)
     {
-        SDL_Log("[SceneCache] Group blobs: %.1f MB on disk from %.1f MB of arena data (%.2fx)",
-            double(blobBytes) / (1 << 20), double(rawBytes) / (1 << 20), double(rawBytes) / double(blobBytes));
+        SDL_Log("[SceneCache] Group blobs: %.1f MB meshopt + %.1f MB GDeflate on disk from %.1f MB of arena data (%.2fx)",
+            double(meshoptBytes) / (1 << 20), double(dsBytes) / (1 << 20),
+            double(rawBytes) / (1 << 20), double(rawBytes) / double(blobBytes));
     }
 
-    // Read the section back, decode it and compare it to the packing. This is the check that catches an offset
-    // or ordering mistake in the table - at load every such file looks valid. Skipped for very large sections,
-    // where the extra read costs more than it is worth.
+    // Read the section back, decode both records and compare them to the packing. This is the check that catches
+    // an offset or ordering mistake in the table - at load every such file looks valid. Skipped for very large
+    // sections, where the extra read costs more than it is worth.
     if (blobBytes != 0 && blobBytes <= (256ull << 20))
     {
         const std::string verifyPath = cachePath.string();
@@ -328,6 +366,12 @@ bool SaveCookedMesh(
                 ? static_cast<const uint8_t*>(verify.GetDataAt(static_cast<size_t>(ref.m_FileOffset)))
                 : nullptr;
 
+            const bool bDsInRange = ref.m_DsFileOffset <= verify.GetSize() &&
+                ref.m_DsCompressedSize <= verify.GetSize() - ref.m_DsFileOffset;
+            const uint8_t* dsLoaded = bDsInRange
+                ? static_cast<const uint8_t*>(verify.GetDataAt(static_cast<size_t>(ref.m_DsFileOffset)))
+                : nullptr;
+
             raw.assign(ref.m_RawByteSize, 0);
             if (!bInRange ||
                 !ClusterLod::DecodeGroupBlob(loaded, ref.m_ByteSize, counts.m_Triangles, counts.m_Vertices,
@@ -336,6 +380,16 @@ bool SaveCookedMesh(
             {
                 SDL_Log("[SceneCache] Blob verification failed for group %zu at offset %llu: %s", i,
                     static_cast<unsigned long long>(ref.m_FileOffset), cachePath.string().c_str());
+                return false;
+            }
+
+            raw.assign(ref.m_RawByteSize, 0);
+            if (!bDsInRange ||
+                !DirectStorage::DecompressGDeflate(dsLoaded, ref.m_DsCompressedSize, raw.data(), raw.size()) ||
+                memcmp(raw.data(), expected.data(), expected.size() * sizeof(uint32_t)) != 0)
+            {
+                SDL_Log("[SceneCache] DirectStorage blob verification failed for group %zu at offset %llu: %s", i,
+                    static_cast<unsigned long long>(ref.m_DsFileOffset), cachePath.string().c_str());
                 return false;
             }
         }
@@ -408,6 +462,8 @@ bool WriteCookedPart(const std::filesystem::path& partPath, uint32_t meshIndex, 
         // table, the second writes the data.
         std::vector<uint32_t> words;
         std::vector<uint8_t> stored;
+        std::vector<uint8_t> dsStored;
+        std::vector<uint8_t> rawScratch;
         std::vector<GroupCounts> groupCounts(clusters.m_Groups.size());
         auto packGroup = [&clusters, &vertices, &words](const ClusterLod::Group& group)
         {
@@ -463,7 +519,16 @@ bool WriteCookedPart(const std::filesystem::path& partPath, uint32_t meshIndex, 
             refs[g].m_ByteSize    = uint32_t(stored.size());
             refs[g].m_RawByteSize = ClusterLod::GroupBlobRawBytes(groupCounts[g].m_Triangles,
                 groupCounts[g].m_Vertices);
-            blobBytes += refs[g].m_ByteSize;
+            if (!CompressGroupGDeflate(words, refs[g].m_RawByteSize, rawScratch, dsStored))
+            {
+                SDL_Log("[SceneCache] Failed to compress a group blob while saving part: %s", tempPath.string().c_str());
+                os.close();
+                std::filesystem::remove(tempPath, ec);
+                return false;
+            }
+            refs[g].m_DsFileOffset     = blobBytes + refs[g].m_ByteSize;
+            refs[g].m_DsCompressedSize = uint32_t(dsStored.size());
+            blobBytes += refs[g].m_ByteSize + refs[g].m_DsCompressedSize;
         }
         header.m_BlobBytes = blobBytes;
 
@@ -484,6 +549,15 @@ bool WriteCookedPart(const std::filesystem::path& partPath, uint32_t meshIndex, 
             }
             SDL_assert(stored.size() == refs[g].m_ByteSize);
             os.write(reinterpret_cast<const char*>(stored.data()), std::streamsize(stored.size()));
+            if (!CompressGroupGDeflate(words, refs[g].m_RawByteSize, rawScratch, dsStored))
+            {
+                SDL_Log("[SceneCache] Failed to compress a group blob while saving part: %s", tempPath.string().c_str());
+                os.close();
+                std::filesystem::remove(tempPath, ec);
+                return false;
+            }
+            SDL_assert(dsStored.size() == refs[g].m_DsCompressedSize);
+            os.write(reinterpret_cast<const char*>(dsStored.data()), std::streamsize(dsStored.size()));
         }
 
         if (!os.good())
@@ -596,7 +670,6 @@ bool AssembleCookedMesh(const std::filesystem::path& cachePath, const std::vecto
     WritePOD(os, kCookedMeshMagic);
     WritePOD(os, kCookedMeshVersion);
     WritePOD(os, ClusterLod::GetCacheConfigHash(ClusterLod::GetActiveConfig()));
-    WritePOD(os, uint32_t(1));   // clusters cooked
 
     const uint32_t meshCount = uint32_t(meshes.size());
     WritePOD(os, meshCount);
@@ -662,6 +735,7 @@ bool AssembleCookedMesh(const std::filesystem::path& cachePath, const std::vecto
             ClusterLod::GroupBlobRef ref{};
             ReadPOD(is, ref);
             ref.m_FileOffset += offset;
+            ref.m_DsFileOffset += offset;
             outBlobs.m_Groups[globalGroup++] = ref;
         }
         if (is.fail())
@@ -675,7 +749,10 @@ bool AssembleCookedMesh(const std::filesystem::path& cachePath, const std::vecto
     const uint64_t tableBytes = sizeof(uint64_t) + uint64_t(outBlobs.m_Groups.size()) * sizeof(ClusterLod::GroupBlobRef);
     const uint64_t sectionStart = (uint64_t(os.tellp()) + tableBytes + 4095u) & ~uint64_t(4095);
     for (ClusterLod::GroupBlobRef& ref : outBlobs.m_Groups)
+    {
         ref.m_FileOffset += sectionStart;
+        ref.m_DsFileOffset += sectionStart;
+    }
 
     WritePOD(os, uint64_t(outBlobs.m_Groups.size()));
     for (const ClusterLod::GroupBlobRef& ref : outBlobs.m_Groups)

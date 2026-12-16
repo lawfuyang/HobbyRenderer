@@ -34,6 +34,9 @@ public:
 
     // Creates a new ID3D12Fence reference (refcount 1). The caller owns it and releases it through COM.
     virtual void* CreateNativeD3D12Fence(uint64_t initialValue) = 0;
+    // Queue-level fence ordering used by DirectStorage (raw D3D12 stays in D3D12RHI.cpp).
+    virtual void QueueSignalNativeFence(void* nativeFence, uint64_t value) = 0;
+    virtual void QueueWaitNativeFence(void* nativeFence, uint64_t value) = 0;
 
     virtual void Initialize(SDL_Window* window) = 0;
     // Releases the device and every object the RHI owns. Called from ~D3D12GraphicRHI, i.e. when
