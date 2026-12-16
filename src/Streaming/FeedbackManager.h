@@ -112,6 +112,9 @@ namespace nvfeedback
         // tile is discarded by the driver — and only advertised as resident (TTM + MinMip) once all of
         // its writes are recorded.
         void RegisterTileWrites(uint32_t textureIdx, uint32_t tileIndex, uint32_t numWrites);
+        // Queues the heap mapping before a DirectStorage tile write is submitted; the tile is still only made
+        // resident by OnTileWriteQueued once the DirectStorage batch completes.
+        void QueueTileMap(uint32_t textureIdx, uint32_t tileIndex);
         void OnTileWriteQueued(uint32_t textureIdx, uint32_t tileIndex);
 
         // Maps the heap slots of the tiles whose data is being written this frame. Must be called after

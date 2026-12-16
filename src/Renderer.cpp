@@ -8,6 +8,7 @@
 #include "PixCapture.h"
 #include "RenderDocCapture.h"
 #include "SceneLoader.h"
+#include "TextureLoader.h"
 #include "Streaming/FeedbackTexture.h"
 
 #include "shaders/srrhi/cpp/Cluster.h"
@@ -1137,10 +1138,34 @@ void Renderer::InitStreaming()
 
 void Renderer::ShutdownStreaming()
 {
+    // Wait for in-flight DirectStorage tile batches before releasing the tile heaps and sidecar files.
+    while (!m_PendingDirectStorageTileBatches.empty())
+    {
+        for (size_t i = 0; i < m_PendingDirectStorageTileBatches.size(); )
+        {
+            const DirectStorage::BatchState state =
+                m_DirectStorage.PollBatch(m_PendingDirectStorageTileBatches[i].m_BatchId);
+            if (state == DirectStorage::BatchState::Pending)
+            {
+                ++i;
+                continue;
+            }
+            m_PendingDirectStorageTileBatches.erase(m_PendingDirectStorageTileBatches.begin() + i);
+        }
+        if (!m_PendingDirectStorageTileBatches.empty())
+            SDL_Delay(0);
+    }
+
     // Drain any in-flight async requests before destroying resources
     m_AsyncTileIO->WaitIdle();
     m_AsyncTileIO->Flush(nullptr); // discard completed callbacks (resources about to be freed)
     m_AsyncTileIO.reset();
+
+    for (Scene::StreamingTexture& streamingTexture : m_Scene.m_StreamingTextures)
+    {
+        if (streamingTexture.m_TileCache)
+            streamingTexture.m_TileCache->CloseFile(m_DirectStorage);
+    }
 
     if (m_GeometryStreaming)
     {
@@ -1149,12 +1174,129 @@ void Renderer::ShutdownStreaming()
     }
 
     m_FeedbackManager.reset();
+    if (m_DirectStorageTileRequestsSubmitted > 0 || m_DirectStorageTileFallbackCount > 0)
+    {
+        SDL_Log("[Streaming] DirectStorage tiles: %llu requests in %u batches, %llu fallback tiles",
+            static_cast<unsigned long long>(m_DirectStorageTileRequestsSubmitted),
+            m_DirectStorageTileBatchesSubmitted,
+            static_cast<unsigned long long>(m_DirectStorageTileFallbackCount));
+    }
     SDL_Log("[Streaming] Shutdown complete.");
+}
+
+void Renderer::SubmitAsyncTileRequest(uint32_t textureIdx, uint32_t tileIndex, bool bRegisterWrites)
+{
+    nvfeedback::FeedbackTexture* feedbackTex = m_FeedbackManager->GetTextureByIndex(textureIdx);
+    SDL_assert(feedbackTex != nullptr);
+    if (!feedbackTex)
+        return;
+
+    const int userIndex = feedbackTex->GetUserIndex();
+    SDL_assert(userIndex >= 0 && userIndex < (int)m_Scene.m_StreamingTextures.size());
+    if (userIndex < 0 || userIndex >= (int)m_Scene.m_StreamingTextures.size())
+        return;
+
+    Scene::StreamingTexture& st = m_Scene.m_StreamingTextures[userIndex];
+    SDL_assert(st.m_ReservedTexture && st.m_SourceData);
+    nvrhi::TextureHandle reservedTex = feedbackTex->GetReservedTexture();
+    const nvrhi::TextureDesc& texDesc = reservedTex->getDesc();
+    const nvrhi::FormatInfo& fmtInfo = nvrhi::getFormatInfo(texDesc.format);
+
+    std::vector<nvfeedback::FeedbackTextureTileInfo> tileInfos;
+    feedbackTex->GetTileInfo(tileIndex, tileInfos);
+    SDL_assert(!tileInfos.empty());
+    if (bRegisterWrites)
+        m_FeedbackManager->RegisterTileWrites(textureIdx, tileIndex, (uint32_t)tileInfos.size());
+
+    for (const nvfeedback::FeedbackTextureTileInfo& tileInfo : tileInfos)
+    {
+        nvfeedback::TileRequest req;
+        req.m_SourceData         = st.m_SourceData;
+        req.m_ReservedTexture    = st.m_ReservedTexture;
+        req.m_MipLevel           = tileInfo.m_Mip;
+        req.m_TileXInTexels      = tileInfo.m_XInTexels;
+        req.m_TileYInTexels      = tileInfo.m_YInTexels;
+        req.m_TileWidthInTexels  = tileInfo.m_WidthInTexels;
+        req.m_TileHeightInTexels = tileInfo.m_HeightInTexels;
+        req.m_TextureWidth       = texDesc.width;
+        req.m_TextureHeight      = texDesc.height;
+        std::memcpy(req.m_MipOffsets, st.m_MipDataOffsets, sizeof(st.m_MipDataOffsets));
+        req.m_Format             = texDesc.format;
+        req.m_BytesPerBlock      = fmtInfo.bytesPerBlock;
+        req.m_BlockSize          = fmtInfo.blockSize;
+
+        req.m_OnComplete = [textureIdx, tileIndex](
+                                const nvfeedback::TileRequest& r,
+                                const void* tileData, size_t /*tileDataSize*/,
+                                nvrhi::ICommandList* cmd)
+        {
+            SDL_assert(cmd);
+            SDL_assert(r.m_ReservedTexture);
+
+            const nvrhi::FormatInfo& fi = nvrhi::getFormatInfo(r.m_Format);
+            uint32_t tileBlocksW = (r.m_TileWidthInTexels + fi.blockSize - 1) / fi.blockSize;
+            uint32_t rowPitch    = tileBlocksW * fi.bytesPerBlock;
+
+            nvrhi::TextureSlice destSlice{};
+            destSlice.x          = r.m_TileXInTexels;
+            destSlice.y          = r.m_TileYInTexels;
+            destSlice.width      = r.m_TileWidthInTexels;
+            destSlice.height     = r.m_TileHeightInTexels;
+            destSlice.mipLevel   = r.m_MipLevel;
+            destSlice.arraySlice = 0;
+
+            cmd->writeTexture(r.m_ReservedTexture, destSlice, tileData, rowPitch, 0);
+            g_Renderer.m_FeedbackManager->OnTileWriteQueued(textureIdx, tileIndex);
+        };
+
+        m_AsyncTileIO->Submit(std::move(req));
+    }
+}
+
+void Renderer::PollDirectStorageTileBatches()
+{
+    for (size_t i = 0; i < m_PendingDirectStorageTileBatches.size(); )
+    {
+        PendingDirectStorageTileBatch& batch = m_PendingDirectStorageTileBatches[i];
+        const DirectStorage::BatchState state = m_DirectStorage.PollBatch(batch.m_BatchId);
+        if (state == DirectStorage::BatchState::Pending)
+        {
+            ++i;
+            continue;
+        }
+
+        if (state == DirectStorage::BatchState::Completed)
+        {
+            for (const PendingDirectStorageTileBatch::TileRef& ref : batch.m_Tiles)
+            {
+                if (ref.m_TextureIdx < m_FeedbackManager->GetNumTextures())
+                    m_FeedbackManager->OnTileWriteQueued(ref.m_TextureIdx, ref.m_TileIndex);
+            }
+        }
+        else
+        {
+            SDL_Log("[Streaming] DirectStorage tile batch %u failed; falling back to CPU tile I/O", batch.m_BatchId);
+            for (const PendingDirectStorageTileBatch::TileRef& ref : batch.m_Tiles)
+            {
+                if (ref.m_TextureIdx < m_FeedbackManager->GetNumTextures())
+                {
+                    ++m_DirectStorageTileFallbackCount;
+                    SubmitAsyncTileRequest(ref.m_TextureIdx, ref.m_TileIndex, false);
+                }
+            }
+        }
+
+        m_PendingDirectStorageTileBatches.erase(m_PendingDirectStorageTileBatches.begin() + i);
+    }
 }
 
 void Renderer::UpdateStreamingPreRender(nvrhi::CommandListHandle cmd)
 {
     PROFILE_FUNCTION();
+
+    // Completed DirectStorage tile batches become resident before this frame's MinMip rewrite; failed
+    // batches fall back to the CPU path through AsyncTileIO.
+    PollDirectStorageTileBatches();
 
     // -- Phase 1+2+3: Flush + tile mapping + UpdateTileMappings + BeginFrame --
     //
@@ -1196,7 +1338,8 @@ void Renderer::UpdateStreamingPreRender(nvrhi::CommandListHandle cmd)
         // Phase 3: BeginFrame — collect new tile requests.
         // Only release empty heaps when the pending upload queue is empty; releasing
         // heaps while tiles are still pending causes the grow-shrink churn pattern.
-        const bool allowHeapRelease = m_PendingTileRequests.empty();
+        const bool allowHeapRelease = m_PendingTileRequests.empty() &&
+            m_PendingDirectStorageTileBatches.empty();
         m_FeedbackManager->BeginFrame(cmd, newEntries, allowHeapRelease);
 
         // Phase 3b: publish every residency change of this frame (new tiles and evicted ones) into the
@@ -1215,11 +1358,22 @@ void Renderer::UpdateStreamingPreRender(nvrhi::CommandListHandle cmd)
         m_PendingTileRequests.push_back(std::move(entry));
     newEntries.clear();
 
-    if (!m_PendingTileRequests.empty())
+    // Hold the whole tile queue while every DirectStorage completion slot is busy, so a disk-latency spike
+    // defers tiles to a later frame instead of pushing them onto the CPU fallback path.
+    const bool bCanSubmitTiles = !m_DirectStorage.IsAvailable() || m_DirectStorage.HasFreeBatchSlot();
+    if (!m_PendingTileRequests.empty() && bCanSubmitTiles)
     {
         PROFILE_SCOPED("Streaming TileSubmit");
 
         std::vector<nvfeedback::FeedbackTextureUpdate> stillPending;
+
+        struct PendingDirectStorageTile
+        {
+            DirectStorage::TileRegionRequest m_Request;
+            uint32_t m_TextureIdx = UINT32_MAX;
+            uint32_t m_TileIndex = 0;
+        };
+        std::vector<PendingDirectStorageTile> dsSubmissions;
 
         for (nvfeedback::FeedbackTextureUpdate& texUpdate : m_PendingTileRequests)
         {
@@ -1235,8 +1389,6 @@ void Renderer::UpdateStreamingPreRender(nvrhi::CommandListHandle cmd)
             SDL_assert(st.m_ReservedTexture && st.m_SourceData);
 
             nvrhi::TextureHandle reservedTex = feedbackTex->GetReservedTexture();
-            const nvrhi::TextureDesc& texDesc = reservedTex->getDesc();
-            const nvrhi::FormatInfo& fmtInfo = nvrhi::getFormatInfo(texDesc.format);
 
             std::vector<uint32_t> deferredTilesThisEntry;
 
@@ -1252,55 +1404,52 @@ void Renderer::UpdateStreamingPreRender(nvrhi::CommandListHandle cmd)
 
                 std::vector<nvfeedback::FeedbackTextureTileInfo> tileInfos;
                 feedbackTex->GetTileInfo(tileIndex, tileInfos);
+                SDL_assert(!tileInfos.empty());
 
-                // The tile becomes mappable only once every one of these writes has been recorded.
-                m_FeedbackManager->RegisterTileWrites(texUpdate.m_TextureIdx, tileIndex, (uint32_t)tileInfos.size());
-
-                for (const nvfeedback::FeedbackTextureTileInfo& tileInfo : tileInfos)
+                bool bQueuedDirectStorage = false;
+                if (m_DirectStorage.IsAvailable() && st.m_TileCache && st.m_TileCache->IsValid() &&
+                    tileInfos.size() == 1)
                 {
-                    nvfeedback::TileRequest req;
-                    req.m_SourceData         = st.m_SourceData;
-                    req.m_ReservedTexture    = st.m_ReservedTexture;
-                    req.m_MipLevel           = tileInfo.m_Mip;
-                    req.m_TileXInTexels      = tileInfo.m_XInTexels;
-                    req.m_TileYInTexels      = tileInfo.m_YInTexels;
-                    req.m_TileWidthInTexels  = tileInfo.m_WidthInTexels;
-                    req.m_TileHeightInTexels = tileInfo.m_HeightInTexels;
-                    req.m_TextureWidth       = texDesc.width;
-                    req.m_TextureHeight      = texDesc.height;
-                    std::memcpy(req.m_MipOffsets, st.m_MipDataOffsets, sizeof(st.m_MipDataOffsets));
-                    req.m_Format             = texDesc.format;
-                    req.m_BytesPerBlock      = fmtInfo.bytesPerBlock;
-                    req.m_BlockSize          = fmtInfo.blockSize;
-
-                    req.m_OnComplete = [textureIdx = texUpdate.m_TextureIdx, tileIndex](
-                                            const nvfeedback::TileRequest& r,
-                                            const void* tileData, size_t /*tileDataSize*/,
-                                            nvrhi::ICommandList* cmd)
+                    const TiledTextureTileRecord* record = st.m_TileCache->GetTileRecord(tileIndex);
+                    const nvrhi::TileShape& tileShape = st.m_TileCache->GetTileShape();
+                    const nvfeedback::FeedbackTextureTileInfo& tileInfo = tileInfos[0];
+                    const uint32_t tileX = tileShape.widthInTexels > 0
+                        ? tileInfo.m_XInTexels / tileShape.widthInTexels : UINT32_MAX;
+                    const uint32_t tileY = tileShape.heightInTexels > 0
+                        ? tileInfo.m_YInTexels / tileShape.heightInTexels : UINT32_MAX;
+                    void* nativeResource = m_RHI->GetNativeD3D12TextureResource(reservedTex);
+                    if (record && nativeResource && record->m_MipLevel == tileInfo.m_Mip &&
+                        record->m_TileX == tileX && record->m_TileY == tileY)
                     {
-                        SDL_assert(cmd);
-                        SDL_assert(r.m_ReservedTexture);
+                        const uint32_t fileHandle = st.m_TileCache->GetOrOpenFile(m_DirectStorage);
+                        if (fileHandle != 0)
+                        {
+                            m_FeedbackManager->RegisterTileWrites(texUpdate.m_TextureIdx, tileIndex, 1);
+                            m_FeedbackManager->QueueTileMap(texUpdate.m_TextureIdx, tileIndex);
 
-                        const nvrhi::FormatInfo& fi = nvrhi::getFormatInfo(r.m_Format);
-                        uint32_t tileBlocksW = (r.m_TileWidthInTexels + fi.blockSize - 1) / fi.blockSize;
-                        uint32_t rowPitch    = tileBlocksW * fi.bytesPerBlock;
+                            DirectStorage::TileRegionRequest request;
+                            request.m_File = fileHandle;
+                            request.m_DestinationResource = nativeResource;
+                            request.m_FileOffset = record->m_FileOffset;
+                            request.m_CompressedSize = record->m_CompressedSize;
+                            request.m_UncompressedSize = record->m_UncompressedSize;
+                            request.m_Subresource = record->m_MipLevel;
+                            request.m_TileX = record->m_TileX;
+                            request.m_TileY = record->m_TileY;
+                            request.m_TileZ = 0;
 
-                        nvrhi::TextureSlice destSlice{};
-                        destSlice.x          = r.m_TileXInTexels;
-                        destSlice.y          = r.m_TileYInTexels;
-                        destSlice.width      = r.m_TileWidthInTexels;
-                        destSlice.height     = r.m_TileHeightInTexels;
-                        destSlice.mipLevel   = r.m_MipLevel;
-                        destSlice.arraySlice = 0;
+                            dsSubmissions.push_back(PendingDirectStorageTile{
+                                request, texUpdate.m_TextureIdx, tileIndex });
+                            bQueuedDirectStorage = true;
+                        }
+                    }
+                }
 
-                        cmd->writeTexture(r.m_ReservedTexture, destSlice, tileData, rowPitch, 0);
-
-                        // Report the write so the tile is mapped before this copy executes and only
-                        // advertised as resident once all of its writes have been recorded.
-                        g_Renderer.m_FeedbackManager->OnTileWriteQueued(textureIdx, tileIndex);
-                    };
-
-                    m_AsyncTileIO->Submit(std::move(req));
+                if (!bQueuedDirectStorage)
+                {
+                    // The tile becomes mappable only once every one of these writes has been recorded.
+                    m_FeedbackManager->RegisterTileWrites(texUpdate.m_TextureIdx, tileIndex, (uint32_t)tileInfos.size());
+                    SubmitAsyncTileRequest(texUpdate.m_TextureIdx, tileIndex, false);
                 }
 
                 tilesSubmitted++;
@@ -1312,6 +1461,41 @@ void Renderer::UpdateStreamingPreRender(nvrhi::CommandListHandle cmd)
                 deferred.m_TextureIdx = texUpdate.m_TextureIdx;
                 deferred.m_TileIndices = std::move(deferredTilesThisEntry);
                 stillPending.push_back(std::move(deferred));
+            }
+        }
+
+        if (!dsSubmissions.empty())
+        {
+            // Queue the heap mappings before the DirectStorage requests; SubmitTileBatch signals the
+            // graphics fence that DirectStorage waits on, so the mappings are visible first.
+            m_FeedbackManager->MapPendingTiles();
+
+            std::vector<DirectStorage::TileRegionRequest> requests;
+            requests.reserve(dsSubmissions.size());
+            for (const PendingDirectStorageTile& submission : dsSubmissions)
+                requests.push_back(submission.m_Request);
+
+            const uint32_t batchId = m_DirectStorage.SubmitTileBatch(requests);
+            if (batchId != 0)
+            {
+                PendingDirectStorageTileBatch batch;
+                batch.m_BatchId = batchId;
+                batch.m_Tiles.reserve(dsSubmissions.size());
+                for (const PendingDirectStorageTile& submission : dsSubmissions)
+                    batch.m_Tiles.push_back({ submission.m_TextureIdx, submission.m_TileIndex });
+                m_PendingDirectStorageTileBatches.push_back(std::move(batch));
+                m_DirectStorageTileRequestsSubmitted += dsSubmissions.size();
+                ++m_DirectStorageTileBatchesSubmitted;
+            }
+            else
+            {
+                SDL_Log("[Streaming] DirectStorage tile batch submit failed; falling back to CPU for %zu tiles",
+                    dsSubmissions.size());
+                for (const PendingDirectStorageTile& submission : dsSubmissions)
+                {
+                    ++m_DirectStorageTileFallbackCount;
+                    SubmitAsyncTileRequest(submission.m_TextureIdx, submission.m_TileIndex, false);
+                }
             }
         }
 

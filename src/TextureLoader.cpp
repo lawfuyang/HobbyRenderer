@@ -1,6 +1,7 @@
 #include "TextureLoader.h"
 #include "DirectStorage.h"
 #include "GraphicRHI.h"
+#include "TaskExecutor.h"
 #include "Utilities.h"
 
 #define STBI_ONLY_JPEG
@@ -782,6 +783,522 @@ namespace
         return CookCommittedTextureCache(cachePath, desc, sourceData, sourceDataSize, rhi,
             sourceWriteTime, sourceSize, outInfo);
     }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Tiled streaming texture cook cache
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    constexpr uint32_t kTiledTextureCacheMagic = 0x54545344;   // "DSTT"
+    constexpr uint32_t kTiledTextureCacheVersion = 1;
+    constexpr uint32_t kTiledTextureDataAlignment = 16;
+    constexpr uint32_t kTiledStandardTileBytes = 64 * 1024;
+    constexpr uint32_t kTiledPackedBandMaxBytes = 256 * 1024;
+
+    struct TiledTextureCacheHeader
+    {
+        uint32_t m_Magic = 0;
+        uint32_t m_Version = 0;
+        uint64_t m_SourceWriteTime = 0;
+        uint64_t m_SourceSize = 0;
+        uint32_t m_Width = 0;
+        uint32_t m_Height = 0;
+        uint32_t m_Depth = 0;
+        uint32_t m_MipLevels = 0;
+        uint32_t m_ArraySize = 0;
+        uint32_t m_Format = 0;
+        uint32_t m_Dimension = 0;
+        uint32_t m_TileShapeWidth = 0;
+        uint32_t m_TileShapeHeight = 0;
+        uint32_t m_TileShapeDepth = 0;
+        uint32_t m_NumStandardMips = 0;
+        uint32_t m_NumPackedMips = 0;
+        uint32_t m_NumTilesForPackedMips = 0;
+        uint32_t m_StartTileIndexInOverallResource = 0;
+        uint32_t m_NumTiles = 0;
+        uint32_t m_StandardTileCount = 0;
+        uint32_t m_PackedRecordCount = 0;
+        uint64_t m_DataOffset = 0;
+    };
+
+    struct TiledTextureExpectedTile
+    {
+        uint32_t m_Mip = 0;
+        uint32_t m_TileX = 0;
+        uint32_t m_TileY = 0;
+    };
+
+    struct TiledTextureCacheData
+    {
+        std::filesystem::path m_Path;
+        nvrhi::TextureDesc m_Desc;
+        nvrhi::TileShape m_TileShape;
+        nvrhi::PackedMipDesc m_PackedMipDesc;
+        std::vector<TiledTextureTileRecord> m_Tiles;
+        std::vector<TiledTexturePackedRecord> m_PackedRecords;
+    };
+
+    std::filesystem::path GetTiledTextureCachePath(std::string_view sourcePath)
+    {
+        std::filesystem::path cachePath{ std::string(sourcePath) };
+        cachePath += ".dstile";
+        return cachePath;
+    }
+
+    uint64_t AlignUp(uint64_t value, uint64_t alignment)
+    {
+        return (value + alignment - 1) / alignment * alignment;
+    }
+
+    bool BuildExpectedStandardTiles(const nvrhi::PackedMipDesc& packedMipDesc,
+        const std::array<nvrhi::SubresourceTiling, 16>& tilings,
+        std::vector<TiledTextureExpectedTile>& outTiles)
+    {
+        outTiles.clear();
+        if (packedMipDesc.numStandardMips > tilings.size())
+            return false;
+        for (uint32_t mip = 0; mip < packedMipDesc.numStandardMips; ++mip)
+        {
+            const nvrhi::SubresourceTiling& tiling = tilings[mip];
+            if (tiling.widthInTiles == 0 || tiling.heightInTiles == 0 ||
+                tiling.widthInTiles > 4096 || tiling.heightInTiles > 4096)
+                return false;
+            for (uint32_t y = 0; y < tiling.heightInTiles; ++y)
+            {
+                for (uint32_t x = 0; x < tiling.widthInTiles; ++x)
+                    outTiles.push_back(TiledTextureExpectedTile{ mip, x, y });
+            }
+        }
+        return !outTiles.empty();
+    }
+
+    bool ExtractStandardTile(const nvrhi::TextureDesc& desc, const nvrhi::TileShape& tileShape,
+        const uint8_t* sourceBase, size_t sourceDataSize, const size_t* mipDataOffsets,
+        uint32_t mip, uint32_t tileX, uint32_t tileY, std::vector<uint8_t>& outTile)
+    {
+        if (mip >= desc.mipLevels || mip >= srrhi::CommonConsts::MAX_MIP_COUNT)
+            return false;
+        const nvrhi::FormatInfo& info = nvrhi::getFormatInfo(desc.format);
+        const uint32_t mipWidth = std::max(1u, desc.width >> mip);
+        const uint32_t mipHeight = std::max(1u, desc.height >> mip);
+        const uint32_t blocksW = (mipWidth + info.blockSize - 1) / info.blockSize;
+        const uint32_t blocksH = (mipHeight + info.blockSize - 1) / info.blockSize;
+        const uint32_t mipRowPitch = blocksW * info.bytesPerBlock;
+        const uint64_t mipBytes = uint64_t(mipRowPitch) * blocksH;
+        const size_t mipOffset = mipDataOffsets[mip];
+        if (mipOffset > sourceDataSize || mipBytes > sourceDataSize - mipOffset)
+            return false;
+
+        const uint32_t tileBlocksW = (tileShape.widthInTexels + info.blockSize - 1) / info.blockSize;
+        const uint32_t tileBlocksH = (tileShape.heightInTexels + info.blockSize - 1) / info.blockSize;
+        const uint32_t tileRowPitch = tileBlocksW * info.bytesPerBlock;
+        const uint32_t tileBytes = tileRowPitch * tileBlocksH;
+        if (tileBytes != kTiledStandardTileBytes)
+            return false;
+
+        const uint32_t srcBlockX = tileX * tileBlocksW;
+        const uint32_t srcBlockY = tileY * tileBlocksH;
+        if (srcBlockX >= blocksW || srcBlockY >= blocksH)
+            return false;
+        const uint32_t validBlocksW = std::min(tileBlocksW, blocksW - srcBlockX);
+        const uint32_t validBlocksH = std::min(tileBlocksH, blocksH - srcBlockY);
+
+        outTile.assign(tileBytes, 0);
+        const uint8_t* mipBase = sourceBase + mipOffset;
+        for (uint32_t row = 0; row < validBlocksH; ++row)
+        {
+            const uint8_t* sourceRow = mipBase + (srcBlockY + row) * mipRowPitch + srcBlockX * info.bytesPerBlock;
+            memcpy(outTile.data() + row * tileRowPitch, sourceRow, size_t(validBlocksW) * info.bytesPerBlock);
+        }
+        return true;
+    }
+
+    bool TryReadTiledTextureCache(const std::filesystem::path& cachePath, const nvrhi::TextureDesc& desc,
+        const nvrhi::TileShape& tileShape, const nvrhi::PackedMipDesc& packedMipDesc,
+        const std::array<nvrhi::SubresourceTiling, 16>& tilings, uint32_t numTiles,
+        uint64_t sourceWriteTime, uint64_t sourceSize, TiledTextureCacheData& outInfo)
+    {
+        std::error_code ec;
+        const uint64_t fileSize = static_cast<uint64_t>(std::filesystem::file_size(cachePath, ec));
+        if (ec || fileSize < sizeof(TiledTextureCacheHeader))
+            return false;
+
+        std::ifstream is(cachePath, std::ios::binary);
+        if (!is.is_open())
+            return false;
+
+        TiledTextureCacheHeader header{};
+        is.read(reinterpret_cast<char*>(&header), sizeof(header));
+        if (!is.good() || header.m_Magic != kTiledTextureCacheMagic ||
+            header.m_Version != kTiledTextureCacheVersion ||
+            header.m_SourceWriteTime != sourceWriteTime || header.m_SourceSize != sourceSize ||
+            header.m_Width != desc.width || header.m_Height != desc.height || header.m_Depth != desc.depth ||
+            header.m_MipLevels != desc.mipLevels || header.m_ArraySize != desc.arraySize ||
+            header.m_Format != static_cast<uint32_t>(desc.format) ||
+            header.m_Dimension != static_cast<uint32_t>(desc.dimension) ||
+            header.m_TileShapeWidth != tileShape.widthInTexels ||
+            header.m_TileShapeHeight != tileShape.heightInTexels ||
+            header.m_TileShapeDepth != tileShape.depthInTexels ||
+            header.m_NumStandardMips != packedMipDesc.numStandardMips ||
+            header.m_NumPackedMips != packedMipDesc.numPackedMips ||
+            header.m_NumTilesForPackedMips != packedMipDesc.numTilesForPackedMips ||
+            header.m_StartTileIndexInOverallResource != packedMipDesc.startTileIndexInOverallResource ||
+            header.m_NumTiles != numTiles || header.m_StandardTileCount == 0 ||
+            header.m_PackedRecordCount != packedMipDesc.numPackedMips)
+            return false;
+
+        std::vector<TiledTextureExpectedTile> expectedTiles;
+        if (!BuildExpectedStandardTiles(packedMipDesc, tilings, expectedTiles) ||
+            header.m_StandardTileCount != expectedTiles.size())
+            return false;
+
+        const uint64_t tableBytes = uint64_t(header.m_StandardTileCount) * sizeof(TiledTextureTileRecord) +
+            uint64_t(header.m_PackedRecordCount) * sizeof(TiledTexturePackedRecord);
+        const uint64_t expectedTableEnd = sizeof(header) + tableBytes;
+        if (header.m_DataOffset < expectedTableEnd || header.m_DataOffset > fileSize)
+            return false;
+
+        std::vector<TiledTextureTileRecord> tiles(header.m_StandardTileCount);
+        is.read(reinterpret_cast<char*>(tiles.data()), std::streamsize(tiles.size() * sizeof(TiledTextureTileRecord)));
+        std::vector<TiledTexturePackedRecord> packed(header.m_PackedRecordCount);
+        if (!packed.empty())
+            is.read(reinterpret_cast<char*>(packed.data()), std::streamsize(packed.size() * sizeof(TiledTexturePackedRecord)));
+        if (!is.good())
+            return false;
+
+        for (size_t i = 0; i < tiles.size(); ++i)
+        {
+            const TiledTextureTileRecord& record = tiles[i];
+            if (record.m_MipLevel != expectedTiles[i].m_Mip || record.m_TileX != expectedTiles[i].m_TileX ||
+                record.m_TileY != expectedTiles[i].m_TileY ||
+                record.m_CompressedSize == 0 || record.m_UncompressedSize != kTiledStandardTileBytes ||
+                (record.m_FileOffset % kTiledTextureDataAlignment) != 0 ||
+                record.m_FileOffset < header.m_DataOffset || record.m_FileOffset > fileSize ||
+                record.m_CompressedSize > fileSize - record.m_FileOffset)
+                return false;
+        }
+
+        const nvrhi::FormatInfo& info = nvrhi::getFormatInfo(desc.format);
+        for (uint32_t i = 0; i < packed.size(); ++i)
+        {
+            const TiledTexturePackedRecord& record = packed[i];
+            const uint32_t expectedMip = packedMipDesc.numStandardMips + i;
+            if (expectedMip >= desc.mipLevels || record.m_Subresource != expectedMip)
+                return false;
+            const uint32_t mipWidth = std::max(1u, desc.width >> expectedMip);
+            const uint32_t mipHeight = std::max(1u, desc.height >> expectedMip);
+            const uint32_t roundedWidth = info.blockSize > 1
+                ? ((mipWidth + info.blockSize - 1) / info.blockSize) * info.blockSize : mipWidth;
+            const uint32_t roundedHeight = info.blockSize > 1
+                ? ((mipHeight + info.blockSize - 1) / info.blockSize) * info.blockSize : mipHeight;
+            if (record.m_CompressedSize == 0 || record.m_UncompressedSize == 0 ||
+                record.m_UncompressedSize > kTiledPackedBandMaxBytes ||
+                (record.m_FileOffset % kTiledTextureDataAlignment) != 0 ||
+                record.m_FileOffset < header.m_DataOffset || record.m_FileOffset > fileSize ||
+                record.m_CompressedSize > fileSize - record.m_FileOffset ||
+                record.m_RegionLeft != 0 || record.m_RegionTop != 0 || record.m_RegionFront != 0 ||
+                record.m_RegionRight == 0 || record.m_RegionRight > roundedWidth ||
+                record.m_RegionBottom == 0 || record.m_RegionBottom > roundedHeight ||
+                record.m_RegionBack != 1)
+                return false;
+        }
+
+        outInfo.m_Path = cachePath;
+        outInfo.m_Desc = desc;
+        outInfo.m_TileShape = tileShape;
+        outInfo.m_PackedMipDesc = packedMipDesc;
+        outInfo.m_Tiles = std::move(tiles);
+        outInfo.m_PackedRecords = std::move(packed);
+        return true;
+    }
+
+    bool CookTiledTextureCache(const std::filesystem::path& cachePath, const nvrhi::TextureDesc& desc,
+        const void* sourceData, size_t sourceDataSize, const size_t* mipDataOffsets,
+        const nvrhi::TileShape& tileShape, const nvrhi::PackedMipDesc& packedMipDesc,
+        const std::array<nvrhi::SubresourceTiling, 16>& tilings, uint32_t numTiles, GraphicRHI& rhi,
+        uint64_t sourceWriteTime, uint64_t sourceSize, TiledTextureCacheData& outInfo)
+    {
+        if (!sourceData || sourceDataSize == 0 || desc.format == nvrhi::Format::UNKNOWN ||
+            desc.mipLevels == 0 || desc.width == 0 || desc.height == 0 ||
+            desc.dimension != nvrhi::TextureDimension::Texture2D || desc.arraySize != 1)
+            return false;
+
+        std::vector<TiledTextureExpectedTile> tilePlans;
+        if (!BuildExpectedStandardTiles(packedMipDesc, tilings, tilePlans))
+            return false;
+
+        const nvrhi::FormatInfo& info = nvrhi::getFormatInfo(desc.format);
+        const uint32_t tileBlocksW = (tileShape.widthInTexels + info.blockSize - 1) / info.blockSize;
+        const uint32_t tileBlocksH = (tileShape.heightInTexels + info.blockSize - 1) / info.blockSize;
+        if (uint64_t(tileBlocksW) * info.bytesPerBlock * tileBlocksH != kTiledStandardTileBytes)
+            return false;
+        if (tilePlans.size() > (1u << 20))
+            return false;
+
+        const uint8_t* sourceBase = static_cast<const uint8_t*>(sourceData);
+        std::vector<std::vector<uint8_t>> compressedTiles(tilePlans.size());
+        std::atomic<bool> bFailed{ false };
+        ParallelFor(static_cast<uint32_t>(tilePlans.size()), [&](uint32_t index)
+        {
+            if (bFailed.load(std::memory_order_relaxed))
+                return;
+            const TiledTextureExpectedTile& plan = tilePlans[index];
+            std::vector<uint8_t> rawTile;
+            if (!ExtractStandardTile(desc, tileShape, sourceBase, sourceDataSize, mipDataOffsets,
+                plan.m_Mip, plan.m_TileX, plan.m_TileY, rawTile) ||
+                !DirectStorage::CompressGDeflate(rawTile.data(), rawTile.size(), compressedTiles[index]))
+            {
+                bFailed.store(true, std::memory_order_relaxed);
+            }
+        });
+        if (bFailed.load())
+            return false;
+
+        struct PackedPlan
+        {
+            TiledTexturePackedRecord m_Record;
+            std::vector<uint8_t> m_Compressed;
+        };
+        std::vector<PackedPlan> packedPlans;
+        packedPlans.reserve(packedMipDesc.numPackedMips);
+        for (uint32_t i = 0; i < packedMipDesc.numPackedMips; ++i)
+        {
+            const uint32_t mip = packedMipDesc.numStandardMips + i;
+            if (mip >= desc.mipLevels || mip >= srrhi::CommonConsts::MAX_MIP_COUNT)
+                return false;
+
+            std::vector<TextureCopyFootprint> footprints;
+            uint64_t totalBytes = 0;
+            if (!rhi.GetTextureCopyableFootprints(desc, mip, 1, footprints, totalBytes) ||
+                footprints.size() != 1)
+                return false;
+            const TextureCopyFootprint& footprint = footprints[0];
+            if (footprint.m_RowSize == 0 || footprint.m_NumRows == 0 || footprint.m_Width == 0 ||
+                footprint.m_Height == 0 || footprint.m_Depth != 1)
+                return false;
+
+            const uint64_t sourceBytes = uint64_t(footprint.m_RowSize) * footprint.m_NumRows;
+            const size_t sourceOffset = mipDataOffsets[mip];
+            if (sourceOffset > sourceDataSize || sourceBytes > sourceDataSize - sourceOffset)
+                return false;
+
+            nvrhi::TextureDesc bandDesc = desc;
+            bandDesc.width = footprint.m_Width;
+            bandDesc.height = footprint.m_Height;
+            bandDesc.depth = footprint.m_Depth;
+            bandDesc.mipLevels = 1;
+            bandDesc.arraySize = 1;
+            bandDesc.dimension = nvrhi::TextureDimension::Texture2D;
+            std::vector<TextureCopyFootprint> bandFootprints;
+            uint64_t bandTotalBytes = 0;
+            if (!rhi.GetTextureCopyableFootprints(bandDesc, 0, 1, bandFootprints, bandTotalBytes) ||
+                bandFootprints.size() != 1)
+                return false;
+            const TextureCopyFootprint& bandFootprint = bandFootprints[0];
+            if (bandFootprint.m_NumRows != footprint.m_NumRows ||
+                bandTotalBytes == 0 || bandTotalBytes > kTiledPackedBandMaxBytes)
+                return false;
+
+            std::vector<uint8_t> rawBand(static_cast<size_t>(bandTotalBytes), 0);
+            const uint8_t* sourceMip = sourceBase + sourceOffset;
+            for (uint32_t row = 0; row < footprint.m_NumRows; ++row)
+            {
+                memcpy(rawBand.data() + size_t(row) * bandFootprint.m_RowPitch,
+                    sourceMip + size_t(row) * footprint.m_RowSize, footprint.m_RowSize);
+            }
+
+            PackedPlan plan;
+            plan.m_Record.m_UncompressedSize = static_cast<uint32_t>(rawBand.size());
+            plan.m_Record.m_Subresource = mip;
+            plan.m_Record.m_RegionRight = footprint.m_Width;
+            plan.m_Record.m_RegionBottom = footprint.m_Height;
+            plan.m_Record.m_RegionBack = footprint.m_Depth;
+            if (!DirectStorage::CompressGDeflate(rawBand.data(), rawBand.size(), plan.m_Compressed))
+                return false;
+            plan.m_Record.m_CompressedSize = static_cast<uint32_t>(plan.m_Compressed.size());
+            packedPlans.push_back(std::move(plan));
+        }
+
+        const uint64_t headerSize = sizeof(TiledTextureCacheHeader);
+        const uint64_t tileTableSize = uint64_t(tilePlans.size()) * sizeof(TiledTextureTileRecord);
+        const uint64_t packedTableSize = uint64_t(packedPlans.size()) * sizeof(TiledTexturePackedRecord);
+        const uint64_t dataStart = AlignUp(headerSize + tileTableSize + packedTableSize, kTiledTextureDataAlignment);
+
+        std::vector<TiledTextureTileRecord> tileRecords(tilePlans.size());
+        uint64_t cursor = dataStart;
+        for (size_t i = 0; i < tilePlans.size(); ++i)
+        {
+            const uint64_t offset = AlignUp(cursor, kTiledTextureDataAlignment);
+            TiledTextureTileRecord& record = tileRecords[i];
+            record.m_FileOffset = offset;
+            record.m_CompressedSize = static_cast<uint32_t>(compressedTiles[i].size());
+            record.m_UncompressedSize = kTiledStandardTileBytes;
+            record.m_MipLevel = tilePlans[i].m_Mip;
+            record.m_TileX = tilePlans[i].m_TileX;
+            record.m_TileY = tilePlans[i].m_TileY;
+            cursor = offset + compressedTiles[i].size();
+        }
+
+        std::vector<TiledTexturePackedRecord> packedRecords;
+        packedRecords.reserve(packedPlans.size());
+        for (PackedPlan& plan : packedPlans)
+        {
+            const uint64_t offset = AlignUp(cursor, kTiledTextureDataAlignment);
+            plan.m_Record.m_FileOffset = offset;
+            cursor = offset + plan.m_Compressed.size();
+            packedRecords.push_back(plan.m_Record);
+        }
+
+        TiledTextureCacheHeader header{};
+        header.m_Magic = kTiledTextureCacheMagic;
+        header.m_Version = kTiledTextureCacheVersion;
+        header.m_SourceWriteTime = sourceWriteTime;
+        header.m_SourceSize = sourceSize;
+        header.m_Width = desc.width;
+        header.m_Height = desc.height;
+        header.m_Depth = desc.depth;
+        header.m_MipLevels = desc.mipLevels;
+        header.m_ArraySize = desc.arraySize;
+        header.m_Format = static_cast<uint32_t>(desc.format);
+        header.m_Dimension = static_cast<uint32_t>(desc.dimension);
+        header.m_TileShapeWidth = tileShape.widthInTexels;
+        header.m_TileShapeHeight = tileShape.heightInTexels;
+        header.m_TileShapeDepth = tileShape.depthInTexels;
+        header.m_NumStandardMips = packedMipDesc.numStandardMips;
+        header.m_NumPackedMips = packedMipDesc.numPackedMips;
+        header.m_NumTilesForPackedMips = packedMipDesc.numTilesForPackedMips;
+        header.m_StartTileIndexInOverallResource = packedMipDesc.startTileIndexInOverallResource;
+        header.m_NumTiles = numTiles;
+        header.m_StandardTileCount = static_cast<uint32_t>(tileRecords.size());
+        header.m_PackedRecordCount = static_cast<uint32_t>(packedRecords.size());
+        header.m_DataOffset = dataStart;
+
+        std::filesystem::path tempPath = cachePath;
+        tempPath += ".tmp";
+        std::ofstream os(tempPath, std::ios::binary | std::ios::trunc);
+        if (!os.is_open())
+            return false;
+
+        os.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        os.write(reinterpret_cast<const char*>(tileRecords.data()),
+            std::streamsize(tileRecords.size() * sizeof(TiledTextureTileRecord)));
+        if (!packedRecords.empty())
+            os.write(reinterpret_cast<const char*>(packedRecords.data()),
+                std::streamsize(packedRecords.size() * sizeof(TiledTexturePackedRecord)));
+        if (!os.good())
+        {
+            os.close();
+            std::error_code removeError;
+            std::filesystem::remove(tempPath, removeError);
+            return false;
+        }
+
+        for (size_t i = 0; i < tileRecords.size(); ++i)
+        {
+            os.seekp(static_cast<std::streamoff>(tileRecords[i].m_FileOffset), std::ios_base::beg);
+            os.write(reinterpret_cast<const char*>(compressedTiles[i].data()),
+                std::streamsize(compressedTiles[i].size()));
+            if (!os.good())
+            {
+                os.close();
+                std::error_code removeError;
+                std::filesystem::remove(tempPath, removeError);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < packedPlans.size(); ++i)
+        {
+            os.seekp(static_cast<std::streamoff>(packedRecords[i].m_FileOffset), std::ios_base::beg);
+            os.write(reinterpret_cast<const char*>(packedPlans[i].m_Compressed.data()),
+                std::streamsize(packedPlans[i].m_Compressed.size()));
+            if (!os.good())
+            {
+                os.close();
+                std::error_code removeError;
+                std::filesystem::remove(tempPath, removeError);
+                return false;
+            }
+        }
+        os.close();
+
+        std::error_code ec;
+        std::filesystem::remove(cachePath, ec);
+        ec.clear();
+        std::filesystem::rename(tempPath, cachePath, ec);
+        if (ec)
+        {
+            SDL_Log("[TextureCache] Failed to publish %s: %s", cachePath.string().c_str(), ec.message().c_str());
+            std::filesystem::remove(tempPath, ec);
+            return false;
+        }
+
+        outInfo.m_Path = cachePath;
+        outInfo.m_Desc = desc;
+        outInfo.m_TileShape = tileShape;
+        outInfo.m_PackedMipDesc = packedMipDesc;
+        outInfo.m_Tiles = std::move(tileRecords);
+        outInfo.m_PackedRecords = std::move(packedRecords);
+        return true;
+    }
+}
+
+TiledTextureCache::TiledTextureCache() = default;
+TiledTextureCache::~TiledTextureCache() = default;
+
+uint32_t TiledTextureCache::GetOrOpenFile(DirectStorage& directStorage)
+{
+    if (m_FileHandle == 0)
+        m_FileHandle = directStorage.OpenFile(m_Path);
+    return m_FileHandle;
+}
+
+void TiledTextureCache::CloseFile(DirectStorage& directStorage)
+{
+    if (m_FileHandle != 0)
+    {
+        directStorage.CloseFile(m_FileHandle);
+        m_FileHandle = 0;
+    }
+}
+
+std::shared_ptr<TiledTextureCache> EnsureTiledTextureCache(
+    const std::filesystem::path& sourcePath,
+    const nvrhi::TextureDesc& desc,
+    const void* sourceData,
+    size_t sourceDataSize,
+    const size_t mipDataOffsets[srrhi::CommonConsts::MAX_MIP_COUNT],
+    const nvrhi::TileShape& tileShape,
+    const nvrhi::PackedMipDesc& packedMipDesc,
+    const std::array<nvrhi::SubresourceTiling, 16>& subresourceTilings,
+    GraphicRHI& rhi,
+    bool& outCooked)
+{
+    outCooked = false;
+    uint64_t sourceWriteTime = 0;
+    uint64_t sourceSize = 0;
+    if (!GetSourceFileInfo(sourcePath, sourceWriteTime, sourceSize))
+        return nullptr;
+
+    const uint32_t numTiles = packedMipDesc.startTileIndexInOverallResource + packedMipDesc.numTilesForPackedMips;
+    const std::filesystem::path cachePath = GetTiledTextureCachePath(sourcePath.string());
+    TiledTextureCacheData data;
+    if (!TryReadTiledTextureCache(cachePath, desc, tileShape, packedMipDesc, subresourceTilings, numTiles,
+        sourceWriteTime, sourceSize, data))
+    {
+        if (!CookTiledTextureCache(cachePath, desc, sourceData, sourceDataSize, mipDataOffsets, tileShape,
+            packedMipDesc, subresourceTilings, numTiles, rhi, sourceWriteTime, sourceSize, data))
+            return nullptr;
+        outCooked = true;
+    }
+
+    std::shared_ptr<TiledTextureCache> cache = std::make_shared<TiledTextureCache>();
+    cache->m_Path = std::move(data.m_Path);
+    cache->m_Desc = data.m_Desc;
+    cache->m_TileShape = data.m_TileShape;
+    cache->m_PackedMipDesc = data.m_PackedMipDesc;
+    cache->m_Tiles = std::move(data.m_Tiles);
+    cache->m_PackedRecords = std::move(data.m_PackedRecords);
+    cache->m_bValid = true;
+    return cache;
 }
 
 struct CommittedTextureLoader::Impl
@@ -874,6 +1391,7 @@ struct CommittedTextureLoader::Impl
         for (const TextureBandRecord& band : bands)
         {
             DirectStorage::TextureRegionRequest request;
+            request.m_File = file;
             request.m_DestinationResource = nativeResource;
             request.m_FileOffset = band.m_FileOffset;
             request.m_CompressedSize = band.m_CompressedSize;
@@ -891,7 +1409,7 @@ struct CommittedTextureLoader::Impl
         uint32_t batchId = 0;
         for (;;)
         {
-            batchId = m_DirectStorage.SubmitTextureBatch(file, requests);
+            batchId = m_DirectStorage.SubmitTextureBatch(requests);
             if (batchId != 0)
                 break;
             if (m_Pending.empty())

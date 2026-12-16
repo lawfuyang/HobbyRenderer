@@ -37,6 +37,93 @@ private:
     std::unique_ptr<Impl> m_Impl;
 };
 
+struct TiledTextureTileRecord
+{
+    uint64_t m_FileOffset = 0;
+    uint32_t m_CompressedSize = 0;
+    uint32_t m_UncompressedSize = 0;
+    uint32_t m_MipLevel = 0;
+    uint32_t m_TileX = 0;
+    uint32_t m_TileY = 0;
+};
+
+struct TiledTexturePackedRecord
+{
+    uint64_t m_FileOffset = 0;
+    uint32_t m_CompressedSize = 0;
+    uint32_t m_UncompressedSize = 0;
+    uint32_t m_Subresource = 0;
+    uint32_t m_RegionLeft = 0;
+    uint32_t m_RegionTop = 0;
+    uint32_t m_RegionFront = 0;
+    uint32_t m_RegionRight = 0;
+    uint32_t m_RegionBottom = 0;
+    uint32_t m_RegionBack = 0;
+};
+
+// Cooked tile-streaming sidecar for one tiled (sampler-feedback) texture. Standard tiles are stored in
+// CopyTiles linear-in-64KiB-tile layout; packed mips are stored in copyable-footprint layout for
+// DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION.
+class TiledTextureCache
+{
+public:
+    TiledTextureCache();
+    ~TiledTextureCache();
+
+    TiledTextureCache(const TiledTextureCache&) = delete;
+    TiledTextureCache& operator=(const TiledTextureCache&) = delete;
+
+    bool IsValid() const { return m_bValid; }
+    const nvrhi::TextureDesc& GetDesc() const { return m_Desc; }
+    const nvrhi::TileShape& GetTileShape() const { return m_TileShape; }
+    uint32_t GetNumStandardTiles() const { return static_cast<uint32_t>(m_Tiles.size()); }
+
+    const TiledTextureTileRecord* GetTileRecord(uint32_t tileIndex) const
+    {
+        return tileIndex < m_Tiles.size() ? &m_Tiles[tileIndex] : nullptr;
+    }
+
+    const std::vector<TiledTexturePackedRecord>& GetPackedRecords() const { return m_PackedRecords; }
+
+    // Opens the sidecar through DirectStorage on first use; returns 0 (invalid) when opening fails.
+    uint32_t GetOrOpenFile(DirectStorage& directStorage);
+    void CloseFile(DirectStorage& directStorage);
+
+private:
+    friend std::shared_ptr<TiledTextureCache> EnsureTiledTextureCache(
+        const std::filesystem::path& sourcePath,
+        const nvrhi::TextureDesc& desc,
+        const void* sourceData,
+        size_t sourceDataSize,
+        const size_t mipDataOffsets[srrhi::CommonConsts::MAX_MIP_COUNT],
+        const nvrhi::TileShape& tileShape,
+        const nvrhi::PackedMipDesc& packedMipDesc,
+        const std::array<nvrhi::SubresourceTiling, 16>& subresourceTilings,
+        GraphicRHI& rhi,
+        bool& outCooked);
+
+    std::filesystem::path m_Path;
+    nvrhi::TextureDesc m_Desc;
+    nvrhi::TileShape m_TileShape;
+    nvrhi::PackedMipDesc m_PackedMipDesc;
+    std::vector<TiledTextureTileRecord> m_Tiles;
+    std::vector<TiledTexturePackedRecord> m_PackedRecords;
+    uint32_t m_FileHandle = 0;
+    bool m_bValid = false;
+};
+
+std::shared_ptr<TiledTextureCache> EnsureTiledTextureCache(
+    const std::filesystem::path& sourcePath,
+    const nvrhi::TextureDesc& desc,
+    const void* sourceData,
+    size_t sourceDataSize,
+    const size_t mipDataOffsets[srrhi::CommonConsts::MAX_MIP_COUNT],
+    const nvrhi::TileShape& tileShape,
+    const nvrhi::PackedMipDesc& packedMipDesc,
+    const std::array<nvrhi::SubresourceTiling, 16>& subresourceTilings,
+    GraphicRHI& rhi,
+    bool& outCooked);
+
 bool LoadTexture(std::string_view filePath, nvrhi::TextureDesc& desc, std::unique_ptr<MemoryMappedDataReader>& data);
 void LoadDDSTexture(std::string_view filePath, nvrhi::TextureDesc& desc, std::unique_ptr<MemoryMappedDataReader>& data);
 void LoadSTBITexture(std::string_view filePath, nvrhi::TextureDesc& desc, std::unique_ptr<MemoryMappedDataReader>& data);

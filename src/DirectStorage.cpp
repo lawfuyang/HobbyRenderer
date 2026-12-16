@@ -265,6 +265,16 @@ struct DirectStorage::Impl
         m_Files.erase(it);
     }
 
+    bool HasFreeBatchSlot() const
+    {
+        for (bool bActive : m_bBatchActive)
+        {
+            if (!bActive)
+                return true;
+        }
+        return false;
+    }
+
     uint32_t SubmitPreparedRequests(const std::vector<DSTORAGE_REQUEST>& dsRequests)
     {
         SDL_assert(m_Rhi != nullptr);
@@ -340,7 +350,7 @@ struct DirectStorage::Impl
         return SubmitPreparedRequests(dsRequests);
     }
 
-    uint32_t SubmitTextureBatch(FileHandle fileHandle, std::span<const TextureRegionRequest> requests)
+    uint32_t SubmitTextureBatch(std::span<const TextureRegionRequest> requests)
     {
         SDL_assert(m_Rhi != nullptr);
         if (!m_bInitialized || !m_Rhi || requests.empty())
@@ -349,17 +359,14 @@ struct DirectStorage::Impl
         if (requests.size() > m_MaxBatchRequests)
             return 0;
 
-        const auto fileIt = m_Files.find(fileHandle);
-        SDL_assert(fileIt != m_Files.end());
-        if (fileIt == m_Files.end())
-            return 0;
-
         std::vector<DSTORAGE_REQUEST> dsRequests;
         dsRequests.reserve(requests.size());
         for (const TextureRegionRequest& src : requests)
         {
+            const auto fileIt = m_Files.find(src.m_File);
+            SDL_assert(fileIt != m_Files.end());
             SDL_assert(src.m_DestinationResource != nullptr);
-            if (!src.m_DestinationResource)
+            if (fileIt == m_Files.end() || !src.m_DestinationResource)
                 return 0;
             DSTORAGE_REQUEST request{};
             request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
@@ -377,6 +384,45 @@ struct DirectStorage::Impl
             request.Destination.Texture.Region.right = src.m_RegionRight;
             request.Destination.Texture.Region.bottom = src.m_RegionBottom;
             request.Destination.Texture.Region.back = src.m_RegionBack;
+            request.UncompressedSize = src.m_UncompressedSize;
+            dsRequests.push_back(request);
+        }
+        return SubmitPreparedRequests(dsRequests);
+    }
+
+    uint32_t SubmitTileBatch(std::span<const TileRegionRequest> requests)
+    {
+        SDL_assert(m_Rhi != nullptr);
+        if (!m_bInitialized || !m_Rhi || requests.empty())
+            return 0;
+        SDL_assert(requests.size() <= m_MaxBatchRequests);
+        if (requests.size() > m_MaxBatchRequests)
+            return 0;
+
+        std::vector<DSTORAGE_REQUEST> dsRequests;
+        dsRequests.reserve(requests.size());
+        for (const TileRegionRequest& src : requests)
+        {
+            const auto fileIt = m_Files.find(src.m_File);
+            SDL_assert(fileIt != m_Files.end());
+            SDL_assert(src.m_DestinationResource != nullptr);
+            if (fileIt == m_Files.end() || !src.m_DestinationResource)
+                return 0;
+            DSTORAGE_REQUEST request{};
+            request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TILES;
+            request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+            request.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+            request.Source.File.Source = fileIt->second.Get();
+            request.Source.File.Offset = src.m_FileOffset;
+            request.Source.File.Size = src.m_CompressedSize;
+            request.Destination.Tiles.Resource = static_cast<ID3D12Resource*>(src.m_DestinationResource);
+            request.Destination.Tiles.TiledRegionStartCoordinate.X = src.m_TileX;
+            request.Destination.Tiles.TiledRegionStartCoordinate.Y = src.m_TileY;
+            request.Destination.Tiles.TiledRegionStartCoordinate.Z = src.m_TileZ;
+            request.Destination.Tiles.TiledRegionStartCoordinate.Subresource = src.m_Subresource;
+            request.Destination.Tiles.TileRegionSize.NumTiles = 1;
+            request.Destination.Tiles.TileRegionSize.UseBox = FALSE;
             request.UncompressedSize = src.m_UncompressedSize;
             dsRequests.push_back(request);
         }
@@ -403,7 +449,7 @@ struct DirectStorage::Impl
             return BatchState::Pending;
         if (FAILED(hr))
         {
-            SDL_Log("[DirectStorage] GPU buffer batch %u failed: 0x%08X (%u requests)", batch,
+            SDL_Log("[DirectStorage] GPU batch %u failed: 0x%08X (%u requests)", batch,
                     static_cast<uint32_t>(hr), m_BatchRequestCounts[slot]);
             LogQueueErrorRecords(m_GpuQueue.Get(), "HobbyRenderer GPU");
             m_bBatchActive[slot] = false;
@@ -575,15 +621,25 @@ uint32_t DirectStorage::GetMaxBatchRequests() const
     return m_Impl ? m_Impl->m_MaxBatchRequests : 0;
 }
 
+bool DirectStorage::HasFreeBatchSlot() const
+{
+    return m_Impl && m_Impl->HasFreeBatchSlot();
+}
+
 uint32_t DirectStorage::SubmitBufferBatch(FileHandle file, void* destinationResource,
                                           std::span<const BufferRequest> requests)
 {
     return m_Impl ? m_Impl->SubmitBufferBatch(file, destinationResource, requests) : 0;
 }
 
-uint32_t DirectStorage::SubmitTextureBatch(FileHandle file, std::span<const TextureRegionRequest> requests)
+uint32_t DirectStorage::SubmitTextureBatch(std::span<const TextureRegionRequest> requests)
 {
-    return m_Impl ? m_Impl->SubmitTextureBatch(file, requests) : 0;
+    return m_Impl ? m_Impl->SubmitTextureBatch(requests) : 0;
+}
+
+uint32_t DirectStorage::SubmitTileBatch(std::span<const TileRegionRequest> requests)
+{
+    return m_Impl ? m_Impl->SubmitTileBatch(requests) : 0;
 }
 
 DirectStorage::BatchState DirectStorage::PollBatch(uint32_t batch)

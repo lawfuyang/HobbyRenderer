@@ -44,8 +44,12 @@ namespace nvfeedback
         nvrhi::BufferHandle GetFeedbackResolveBuffer(uint32_t frameIndex) { return m_FeedbackResolveBuffers[frameIndex]; }
         uint32_t GetNumTiles() const                     { return m_NumTiles; }
         const nvrhi::TileShape& GetTileShape() const     { return m_TileShape; }
-        const nvrhi::PackedMipDesc& GetPackedMipInfo() const { return m_PackedMipDesc; }
-        uint32_t GetTiledTextureId() const               { return m_TiledTextureId; }
+        const nvrhi::PackedMipDesc& GetPackedMipInfo() const { return m_PackedMipDesc; }        const nvrhi::SubresourceTiling& GetSubresourceTiling(uint32_t mip) const
+        {
+            SDL_assert(mip < m_SubresourceTilings.size());
+            return m_SubresourceTilings[mip];
+        }
+        const std::array<nvrhi::SubresourceTiling, 16>& GetSubresourceTilings() const { return m_SubresourceTilings; }        uint32_t GetTiledTextureId() const               { return m_TiledTextureId; }
 
         // User-defined index for O(1) lookup into external data structures (e.g., Scene::m_StreamingTextures)
         int  GetUserIndex() const              { return m_UserIndex; }
@@ -64,6 +68,7 @@ namespace nvfeedback
         uint32_t m_NumTiles = 0;
         nvrhi::PackedMipDesc m_PackedMipDesc{};
         nvrhi::TileShape m_TileShape{};
+        std::array<nvrhi::SubresourceTiling, 16> m_SubresourceTilings{};
 
         uint32_t m_FeedbackMapWidth = 0;
         uint32_t m_FeedbackMapHeight = 0;

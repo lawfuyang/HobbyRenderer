@@ -19,6 +19,7 @@ public:
 
     struct TextureRegionRequest
     {
+        FileHandle m_File = kInvalidFile;
         void* m_DestinationResource = nullptr;
         uint64_t m_FileOffset = 0;
         uint32_t m_CompressedSize = 0;
@@ -30,6 +31,20 @@ public:
         uint32_t m_RegionRight = 0;
         uint32_t m_RegionBottom = 0;
         uint32_t m_RegionBack = 0;
+    };
+
+    // One tile of a tiled texture; the source bytes must be in CopyTiles linear-in-64KiB-tile layout.
+    struct TileRegionRequest
+    {
+        FileHandle m_File = kInvalidFile;
+        void* m_DestinationResource = nullptr;
+        uint64_t m_FileOffset = 0;
+        uint32_t m_CompressedSize = 0;
+        uint32_t m_UncompressedSize = 0;
+        uint32_t m_Subresource = 0;
+        uint32_t m_TileX = 0;
+        uint32_t m_TileY = 0;
+        uint32_t m_TileZ = 0;
     };
 
     enum class BatchState : uint32_t
@@ -62,13 +77,19 @@ public:
     // Largest number of requests that fits in one batch alongside the fence/status entries.
     uint32_t GetMaxBatchRequests() const;
 
+    // True when one completion-fence slot is free for a new batch.
+    bool HasFreeBatchSlot() const;
+
     // Submits one batch of GDeflate-compressed file ranges into a destination buffer.
     // Returns a batch handle, or 0 when no batch slot is free or submission failed.
     uint32_t SubmitBufferBatch(FileHandle file, void* destinationResource,
                                std::span<const BufferRequest> requests);
 
-    // Submits one batch of GDeflate-compressed file ranges into regions of one destination texture.
-    uint32_t SubmitTextureBatch(FileHandle file, std::span<const TextureRegionRequest> requests);
+    // Submits one batch of GDeflate-compressed file ranges into regions of destination textures.
+    uint32_t SubmitTextureBatch(std::span<const TextureRegionRequest> requests);
+
+    // Submits one batch of GDeflate-compressed 64 KiB tiles into tiled destination resources.
+    uint32_t SubmitTileBatch(std::span<const TileRegionRequest> requests);
 
     // Polls a batch. A Completed batch has also ordered the graphics queue after the DirectStorage
     // completion fence, and both Completed and Failed release the batch slot.

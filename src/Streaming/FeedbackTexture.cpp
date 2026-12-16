@@ -11,7 +11,9 @@ namespace nvfeedback
         {
             nvrhi::TextureDesc textureDesc = desc;
             textureDesc.isTiled = true;
-            textureDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+            // DirectStorage tile/texture-region destinations must be in COMMON; the bindless bindings and nvrhi's
+            // writeTexture path both accept the reserved texture staying in that state.
+            textureDesc.initialState = nvrhi::ResourceStates::Common;
             textureDesc.keepInitialState = true;
             textureDesc.debugName = "Reserved Texture";
             m_ReservedTexture = device->createTexture(textureDesc);
@@ -28,6 +30,7 @@ namespace nvfeedback
         device->getTextureTiling(m_ReservedTexture, &m_NumTiles, &m_PackedMipDesc, &m_TileShape, &mipLevels, tilingsInfo.data());
 
         SDL_assert(m_NumTiles > 0 && "getTextureTiling() returned zero tiles");
+        m_SubresourceTilings = tilingsInfo;
 
         // Register with TTM
         rtxts::TiledLevelDesc tiledLevelDescs[16]{};

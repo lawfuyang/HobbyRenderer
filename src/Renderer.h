@@ -607,8 +607,28 @@ public:
     // deferred to the next frame.  Drained before new requests each frame.
     std::vector<nvfeedback::FeedbackTextureUpdate> m_PendingTileRequests;
 
-    // Count of tile indices actually submitted to AsyncTileIO this frame (for UI/debug).
+    struct PendingDirectStorageTileBatch
+    {
+        struct TileRef
+        {
+            uint32_t m_TextureIdx = UINT32_MAX;
+            uint32_t m_TileIndex = 0;
+        };
+
+        uint32_t m_BatchId = 0;
+        std::vector<TileRef> m_Tiles;
+    };
+    std::vector<PendingDirectStorageTileBatch> m_PendingDirectStorageTileBatches;
+
+    void PollDirectStorageTileBatches();
+    void SubmitAsyncTileRequest(uint32_t textureIdx, uint32_t tileIndex, bool bRegisterWrites);
+
+    // Count of tile indices actually submitted to AsyncTileIO or DirectStorage this frame (for UI/debug).
     uint32_t m_TilesSubmittedThisFrame = 0;
+
+    uint64_t m_DirectStorageTileRequestsSubmitted = 0;
+    uint32_t m_DirectStorageTileBatchesSubmitted = 0;
+    uint64_t m_DirectStorageTileFallbackCount = 0;
 
     int m_TileResidencyDebugTextureIdx = -1; // -1 = disabled, 0..N = selected feedback texture index
 

@@ -533,6 +533,20 @@ namespace nvfeedback
         m_TileWritesOutstanding[(uint64_t(textureIdx) << 32) | tileIndex] = TileWriteState{ .m_Remaining = numWrites };
     }
 
+    void FeedbackManager::QueueTileMap(uint32_t textureIdx, uint32_t tileIndex)
+    {
+        auto it = m_TileWritesOutstanding.find((uint64_t(textureIdx) << 32) | tileIndex);
+        SDL_assert(it != m_TileWritesOutstanding.end());
+        if (it == m_TileWritesOutstanding.end())
+            return;
+
+        if (!it->second.m_bMapQueued)
+        {
+            it->second.m_bMapQueued = true;
+            m_TilesToMap.emplace_back(textureIdx, tileIndex);
+        }
+    }
+
     void FeedbackManager::OnTileWriteQueued(uint32_t textureIdx, uint32_t tileIndex)
     {
         auto it = m_TileWritesOutstanding.find((uint64_t(textureIdx) << 32) | tileIndex);
@@ -541,11 +555,7 @@ namespace nvfeedback
             return;
 
         // Map the tile before its first write is recorded, so the write lands in mapped memory
-        if (!it->second.m_bMapQueued)
-        {
-            it->second.m_bMapQueued = true;
-            m_TilesToMap.emplace_back(textureIdx, tileIndex);
-        }
+        QueueTileMap(textureIdx, tileIndex);
 
         if (--it->second.m_Remaining == 0)
         {
