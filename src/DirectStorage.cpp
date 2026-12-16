@@ -265,6 +265,45 @@ struct DirectStorage::Impl
         m_Files.erase(it);
     }
 
+    uint32_t SubmitPreparedRequests(const std::vector<DSTORAGE_REQUEST>& dsRequests)
+    {
+        SDL_assert(m_Rhi != nullptr);
+        if (!m_bInitialized || !m_Rhi || dsRequests.empty())
+            return 0;
+        SDL_assert(dsRequests.size() <= m_MaxBatchRequests);
+        if (dsRequests.size() > m_MaxBatchRequests)
+            return 0;
+
+        uint32_t slot = kBatchSlotCount;
+        for (uint32_t i = 0; i < kBatchSlotCount; ++i)
+        {
+            if (!m_bBatchActive[i])
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == kBatchSlotCount)
+            return 0;
+
+        // DirectStorage writes on its own internal queue: wait for the graphics queue's prior readers of these
+        // destinations before overwriting them.
+        ++m_GraphicsFenceValue;
+        m_Rhi->QueueSignalNativeFence(m_GraphicsFence.Get(), m_GraphicsFenceValue);
+
+        m_GpuQueue->EnqueueRequests(dsRequests.data(), static_cast<UINT>(dsRequests.size()),
+            m_GraphicsFence.Get(), m_GraphicsFenceValue, DSTORAGE_ENQUEUE_REQUEST_FLAG_NONE);
+        ++m_BatchFenceValues[slot];
+        m_GpuQueue->EnqueueSignal(m_BatchFences[slot].Get(), m_BatchFenceValues[slot]);
+        m_GpuQueue->EnqueueStatus(m_GpuStatusArray.Get(), slot);
+        m_GpuQueue->Submit();
+
+        ++m_BatchGenerations[slot];
+        m_BatchRequestCounts[slot] = static_cast<uint32_t>(dsRequests.size());
+        m_bBatchActive[slot] = true;
+        return (m_BatchGenerations[slot] << 8) | (slot + 1);
+    }
+
     uint32_t SubmitBufferBatch(FileHandle fileHandle, void* destinationResource,
                                std::span<const BufferRequest> requests)
     {
@@ -278,18 +317,6 @@ struct DirectStorage::Impl
         const auto fileIt = m_Files.find(fileHandle);
         SDL_assert(fileIt != m_Files.end());
         if (fileIt == m_Files.end())
-            return 0;
-
-        uint32_t slot = kBatchSlotCount;
-        for (uint32_t i = 0; i < kBatchSlotCount; ++i)
-        {
-            if (!m_bBatchActive[i])
-            {
-                slot = i;
-                break;
-            }
-        }
-        if (slot == kBatchSlotCount)
             return 0;
 
         std::vector<DSTORAGE_REQUEST> dsRequests;
@@ -310,23 +337,50 @@ struct DirectStorage::Impl
             request.UncompressedSize = src.m_UncompressedSize;
             dsRequests.push_back(request);
         }
+        return SubmitPreparedRequests(dsRequests);
+    }
 
-        // DirectStorage writes on its own internal queue: wait for the graphics queue's prior readers of these
-        // arena blocks before overwriting them.
-        ++m_GraphicsFenceValue;
-        m_Rhi->QueueSignalNativeFence(m_GraphicsFence.Get(), m_GraphicsFenceValue);
+    uint32_t SubmitTextureBatch(FileHandle fileHandle, std::span<const TextureRegionRequest> requests)
+    {
+        SDL_assert(m_Rhi != nullptr);
+        if (!m_bInitialized || !m_Rhi || requests.empty())
+            return 0;
+        SDL_assert(requests.size() <= m_MaxBatchRequests);
+        if (requests.size() > m_MaxBatchRequests)
+            return 0;
 
-        m_GpuQueue->EnqueueRequests(dsRequests.data(), static_cast<UINT>(dsRequests.size()),
-            m_GraphicsFence.Get(), m_GraphicsFenceValue, DSTORAGE_ENQUEUE_REQUEST_FLAG_NONE);
-        ++m_BatchFenceValues[slot];
-        m_GpuQueue->EnqueueSignal(m_BatchFences[slot].Get(), m_BatchFenceValues[slot]);
-        m_GpuQueue->EnqueueStatus(m_GpuStatusArray.Get(), slot);
-        m_GpuQueue->Submit();
+        const auto fileIt = m_Files.find(fileHandle);
+        SDL_assert(fileIt != m_Files.end());
+        if (fileIt == m_Files.end())
+            return 0;
 
-        ++m_BatchGenerations[slot];
-        m_BatchRequestCounts[slot] = static_cast<uint32_t>(requests.size());
-        m_bBatchActive[slot] = true;
-        return (m_BatchGenerations[slot] << 8) | (slot + 1);
+        std::vector<DSTORAGE_REQUEST> dsRequests;
+        dsRequests.reserve(requests.size());
+        for (const TextureRegionRequest& src : requests)
+        {
+            SDL_assert(src.m_DestinationResource != nullptr);
+            if (!src.m_DestinationResource)
+                return 0;
+            DSTORAGE_REQUEST request{};
+            request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+            request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+            request.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+            request.Source.File.Source = fileIt->second.Get();
+            request.Source.File.Offset = src.m_FileOffset;
+            request.Source.File.Size = src.m_CompressedSize;
+            request.Destination.Texture.Resource = static_cast<ID3D12Resource*>(src.m_DestinationResource);
+            request.Destination.Texture.SubresourceIndex = src.m_Subresource;
+            request.Destination.Texture.Region.left = src.m_RegionLeft;
+            request.Destination.Texture.Region.top = src.m_RegionTop;
+            request.Destination.Texture.Region.front = src.m_RegionFront;
+            request.Destination.Texture.Region.right = src.m_RegionRight;
+            request.Destination.Texture.Region.bottom = src.m_RegionBottom;
+            request.Destination.Texture.Region.back = src.m_RegionBack;
+            request.UncompressedSize = src.m_UncompressedSize;
+            dsRequests.push_back(request);
+        }
+        return SubmitPreparedRequests(dsRequests);
     }
 
     BatchState PollBatch(uint32_t batch)
@@ -525,6 +579,11 @@ uint32_t DirectStorage::SubmitBufferBatch(FileHandle file, void* destinationReso
                                           std::span<const BufferRequest> requests)
 {
     return m_Impl ? m_Impl->SubmitBufferBatch(file, destinationResource, requests) : 0;
+}
+
+uint32_t DirectStorage::SubmitTextureBatch(FileHandle file, std::span<const TextureRegionRequest> requests)
+{
+    return m_Impl ? m_Impl->SubmitTextureBatch(file, requests) : 0;
 }
 
 DirectStorage::BatchState DirectStorage::PollBatch(uint32_t batch)

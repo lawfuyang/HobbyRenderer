@@ -1,4 +1,6 @@
 #include "TextureLoader.h"
+#include "DirectStorage.h"
+#include "GraphicRHI.h"
 #include "Utilities.h"
 
 #define STBI_ONLY_JPEG
@@ -359,4 +361,660 @@ bool ValidateDDSMipOffsets(const nvrhi::TextureDesc& desc, const size_t offsets[
     const size_t expectedSize = offsets[lastMip] + static_cast<size_t>(blocksW) * blocksH * info.bytesPerBlock;
 
     return expectedSize == totalDataSize;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Committed texture cook cache
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace
+{
+    constexpr uint32_t kCommittedTextureCacheMagic = 0x58545344;   // "DSTX"
+    constexpr uint32_t kCommittedTextureCacheVersion = 1;
+    constexpr uint32_t kCommittedTextureBandMaxBytes = 256 * 1024;
+    constexpr uint32_t kCommittedTexturePlacementAlign = 512;
+
+    struct CommittedTextureCacheHeader
+    {
+        uint32_t m_Magic = 0;
+        uint32_t m_Version = 0;
+        uint64_t m_SourceWriteTime = 0;
+        uint64_t m_SourceSize = 0;
+        uint32_t m_Width = 0;
+        uint32_t m_Height = 0;
+        uint32_t m_Depth = 0;
+        uint32_t m_MipLevels = 0;
+        uint32_t m_ArraySize = 0;
+        uint32_t m_Format = 0;
+        uint32_t m_Dimension = 0;
+        uint32_t m_BandCount = 0;
+        uint64_t m_DataOffset = 0;
+    };
+
+    struct TextureBandRecord
+    {
+        uint64_t m_FileOffset = 0;
+        uint32_t m_CompressedSize = 0;
+        uint32_t m_UncompressedSize = 0;
+        uint32_t m_Subresource = 0;
+        uint32_t m_RegionLeft = 0;
+        uint32_t m_RegionTop = 0;
+        uint32_t m_RegionFront = 0;
+        uint32_t m_RegionRight = 0;
+        uint32_t m_RegionBottom = 0;
+        uint32_t m_RegionBack = 0;
+    };
+
+    struct CommittedTextureCacheInfo
+    {
+        std::filesystem::path m_Path;
+        std::vector<TextureBandRecord> m_Bands;
+    };
+
+    struct TextureBandPlan
+    {
+        uint32_t m_Subresource = 0;
+        uint32_t m_FirstRow = 0;
+        uint32_t m_BandRows = 0;
+        uint32_t m_SourceRows = 0;
+        uint32_t m_SourceDepth = 0;
+        uint64_t m_SourceOffset = 0;
+        uint64_t m_SourceRowPitch = 0;
+        uint32_t m_BandRowPitch = 0;
+        uint32_t m_BandRowsInFootprint = 0;
+        uint64_t m_BandOffset = 0;
+        uint64_t m_BandBytes = 0;
+        uint32_t m_RegionLeft = 0;
+        uint32_t m_RegionTop = 0;
+        uint32_t m_RegionFront = 0;
+        uint32_t m_RegionRight = 0;
+        uint32_t m_RegionBottom = 0;
+        uint32_t m_RegionBack = 0;
+    };
+
+    std::filesystem::path GetCommittedTextureCachePath(std::string_view sourcePath)
+    {
+        std::filesystem::path cachePath{ std::string(sourcePath) };
+        cachePath += ".dstex";
+        return cachePath;
+    }
+
+    bool GetSourceFileInfo(const std::filesystem::path& sourcePath, uint64_t& outWriteTime, uint64_t& outSize)
+    {
+        std::error_code ec;
+        outSize = static_cast<uint64_t>(std::filesystem::file_size(sourcePath, ec));
+        if (ec)
+            return false;
+        const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(sourcePath, ec);
+        if (ec)
+            return false;
+        outWriteTime = static_cast<uint64_t>(writeTime.time_since_epoch().count());
+        return true;
+    }
+
+    bool GetSubresourceMipSlice(const nvrhi::TextureDesc& desc, uint32_t subresource,
+        uint32_t& outMip, uint32_t& outSlice)
+    {
+        if (desc.dimension == nvrhi::TextureDimension::Texture3D)
+        {
+            if (subresource >= desc.mipLevels)
+                return false;
+            outMip = subresource;
+            outSlice = 0;
+            return true;
+        }
+        if (desc.mipLevels == 0 || desc.arraySize == 0)
+            return false;
+        const uint64_t totalSubresources = uint64_t(desc.mipLevels) * desc.arraySize;
+        if (subresource >= totalSubresources)
+            return false;
+        outMip = subresource % desc.mipLevels;
+        outSlice = subresource / desc.mipLevels;
+        return true;
+    }
+
+    bool ValidateBandRecord(const nvrhi::TextureDesc& desc, const TextureBandRecord& band, uint64_t fileSize,
+        uint64_t minimumDataOffset)
+    {
+        if (band.m_CompressedSize == 0 || band.m_UncompressedSize == 0 ||
+            band.m_UncompressedSize > kCommittedTextureBandMaxBytes)
+            return false;
+        if (band.m_FileOffset < minimumDataOffset || band.m_FileOffset > fileSize ||
+            band.m_CompressedSize > fileSize - band.m_FileOffset)
+            return false;
+
+        uint32_t mip = 0;
+        uint32_t slice = 0;
+        if (!GetSubresourceMipSlice(desc, band.m_Subresource, mip, slice))
+            return false;
+        const uint32_t mipWidth = std::max(1u, desc.width >> mip);
+        const uint32_t mipHeight = std::max(1u, desc.height >> mip);
+        const uint32_t mipDepth = desc.dimension == nvrhi::TextureDimension::Texture3D
+            ? std::max(1u, desc.depth >> mip) : 1u;
+        const nvrhi::FormatInfo& info = nvrhi::getFormatInfo(desc.format);
+        const uint32_t roundedWidth = info.blockSize > 1
+            ? ((mipWidth + info.blockSize - 1) / info.blockSize) * info.blockSize : mipWidth;
+        const uint32_t roundedHeight = info.blockSize > 1
+            ? ((mipHeight + info.blockSize - 1) / info.blockSize) * info.blockSize : mipHeight;
+        if (band.m_RegionLeft != 0 || band.m_RegionFront != 0 ||
+            band.m_RegionRight == 0 || band.m_RegionRight > roundedWidth ||
+            band.m_RegionTop >= band.m_RegionBottom || band.m_RegionBottom > roundedHeight ||
+            band.m_RegionBack == 0 || band.m_RegionBack > mipDepth)
+            return false;
+        return true;
+    }
+
+    bool TryReadCommittedTextureCache(const std::filesystem::path& cachePath, const nvrhi::TextureDesc& desc,
+        uint64_t sourceWriteTime, uint64_t sourceSize, CommittedTextureCacheInfo& outInfo)
+    {
+        std::error_code ec;
+        const uint64_t fileSize = static_cast<uint64_t>(std::filesystem::file_size(cachePath, ec));
+        if (ec || fileSize < sizeof(CommittedTextureCacheHeader))
+            return false;
+
+        std::ifstream is(cachePath, std::ios::binary);
+        if (!is.is_open())
+            return false;
+
+        CommittedTextureCacheHeader header{};
+        is.read(reinterpret_cast<char*>(&header), sizeof(header));
+        if (!is.good() || header.m_Magic != kCommittedTextureCacheMagic ||
+            header.m_Version != kCommittedTextureCacheVersion ||
+            header.m_SourceWriteTime != sourceWriteTime || header.m_SourceSize != sourceSize ||
+            header.m_Width != desc.width || header.m_Height != desc.height || header.m_Depth != desc.depth ||
+            header.m_MipLevels != desc.mipLevels || header.m_ArraySize != desc.arraySize ||
+            header.m_Format != static_cast<uint32_t>(desc.format) ||
+            header.m_Dimension != static_cast<uint32_t>(desc.dimension) ||
+            header.m_BandCount == 0 || header.m_BandCount > (1u << 24))
+            return false;
+
+        const uint64_t expectedTableEnd = sizeof(header) + uint64_t(header.m_BandCount) * sizeof(TextureBandRecord);
+        if (header.m_DataOffset < expectedTableEnd || header.m_DataOffset > fileSize)
+            return false;
+
+        std::vector<TextureBandRecord> bands(header.m_BandCount);
+        is.read(reinterpret_cast<char*>(bands.data()), std::streamsize(bands.size() * sizeof(TextureBandRecord)));
+        if (!is.good())
+            return false;
+
+        for (const TextureBandRecord& band : bands)
+        {
+            if (!ValidateBandRecord(desc, band, fileSize, header.m_DataOffset))
+                return false;
+        }
+
+        outInfo.m_Path = cachePath;
+        outInfo.m_Bands = std::move(bands);
+        return true;
+    }
+
+    bool CookCommittedTextureCache(const std::filesystem::path& cachePath, const nvrhi::TextureDesc& desc,
+        const void* sourceData, size_t sourceDataSize, GraphicRHI& rhi,
+        uint64_t sourceWriteTime, uint64_t sourceSize, CommittedTextureCacheInfo& outInfo)
+    {
+        if (!sourceData || sourceDataSize == 0 || desc.format == nvrhi::Format::UNKNOWN ||
+            desc.mipLevels == 0 || desc.width == 0 || desc.height == 0)
+            return false;
+        if (desc.dimension == nvrhi::TextureDimension::Texture3D && desc.arraySize != 1)
+            return false;
+
+        std::vector<TextureBandPlan> plans;
+        const uint32_t sliceCount = desc.dimension == nvrhi::TextureDimension::Texture3D ? 1u : desc.arraySize;
+        uint64_t sourceOffset = 0;
+        const uint8_t* sourceBytes = static_cast<const uint8_t*>(sourceData);
+
+        for (uint32_t slice = 0; slice < sliceCount; ++slice)
+        {
+            for (uint32_t mip = 0; mip < desc.mipLevels; ++mip)
+            {
+                const uint32_t subresource = desc.dimension == nvrhi::TextureDimension::Texture3D
+                    ? mip : mip + desc.mipLevels * slice;
+                std::vector<TextureCopyFootprint> footprints;
+                uint64_t totalBytes = 0;
+                if (!rhi.GetTextureCopyableFootprints(desc, subresource, 1, footprints, totalBytes) ||
+                    footprints.size() != 1)
+                    return false;
+                const TextureCopyFootprint& footprint = footprints[0];
+                if (footprint.m_RowSize == 0 || footprint.m_NumRows == 0 || footprint.m_Width == 0 ||
+                    footprint.m_Height == 0 || footprint.m_Depth == 0)
+                    return false;
+
+                const uint64_t sourceSlicePitch = footprint.m_RowSize * footprint.m_NumRows;
+                const uint64_t subresourceBytes = sourceSlicePitch * footprint.m_Depth;
+                if (sourceOffset > sourceDataSize || subresourceBytes > sourceDataSize - sourceOffset)
+                    return false;
+
+                const uint32_t blockHeight = std::max(1u, footprint.m_Height / footprint.m_NumRows);
+                uint32_t rowsPerBand = footprint.m_NumRows;
+                if (footprint.m_Depth <= 1)
+                {
+                    const uint32_t usable = kCommittedTextureBandMaxBytes > kCommittedTexturePlacementAlign
+                        ? kCommittedTextureBandMaxBytes - kCommittedTexturePlacementAlign : 1;
+                    rowsPerBand = std::max(1u, usable / std::max(1u, footprint.m_RowPitch));
+                    rowsPerBand = std::min(rowsPerBand, footprint.m_NumRows);
+                }
+
+                for (uint32_t firstRow = 0; firstRow < footprint.m_NumRows; )
+                {
+                    uint32_t bandRows = std::min(rowsPerBand, footprint.m_NumRows - firstRow);
+                    TextureBandPlan plan{};
+                    std::vector<TextureCopyFootprint> bandFootprints;
+                    uint64_t bandTotalBytes = 0;
+                    for (;;)
+                    {
+                        plan = TextureBandPlan{};
+                        plan.m_Subresource = subresource;
+                        plan.m_FirstRow = firstRow;
+                        plan.m_BandRows = bandRows;
+                        plan.m_SourceRows = footprint.m_NumRows;
+                        plan.m_SourceDepth = footprint.m_Depth;
+                        plan.m_SourceOffset = sourceOffset;
+                        plan.m_SourceRowPitch = footprint.m_RowSize;
+                        plan.m_RegionLeft = 0;
+                        plan.m_RegionTop = firstRow * blockHeight;
+                        plan.m_RegionFront = 0;
+                        plan.m_RegionRight = footprint.m_Width;
+                        plan.m_RegionBottom = (firstRow + bandRows) * blockHeight;
+                        plan.m_RegionBack = footprint.m_Depth;
+
+                        nvrhi::TextureDesc bandDesc = desc;
+                        bandDesc.width = footprint.m_Width;
+                        bandDesc.height = plan.m_RegionBottom - plan.m_RegionTop;
+                        bandDesc.depth = footprint.m_Depth;
+                        bandDesc.arraySize = 1;
+                        bandDesc.mipLevels = 1;
+                        if (desc.dimension == nvrhi::TextureDimension::Texture3D)
+                            bandDesc.dimension = nvrhi::TextureDimension::Texture3D;
+                        else if (desc.dimension == nvrhi::TextureDimension::Texture1D ||
+                            desc.dimension == nvrhi::TextureDimension::Texture1DArray)
+                            bandDesc.dimension = nvrhi::TextureDimension::Texture1D;
+                        else
+                            bandDesc.dimension = nvrhi::TextureDimension::Texture2D;
+
+                        bandFootprints.clear();
+                        if (!rhi.GetTextureCopyableFootprints(bandDesc, 0, 1, bandFootprints, bandTotalBytes) ||
+                            bandFootprints.size() != 1)
+                            return false;
+                        const TextureCopyFootprint& bandFootprint = bandFootprints[0];
+                        if (bandTotalBytes <= kCommittedTextureBandMaxBytes)
+                        {
+                            plan.m_BandRowPitch = bandFootprint.m_RowPitch;
+                            plan.m_BandRowsInFootprint = bandFootprint.m_NumRows;
+                            plan.m_BandOffset = bandFootprint.m_Offset;
+                            plan.m_BandBytes = bandTotalBytes;
+                            break;
+                        }
+                        if (footprint.m_Depth > 1 || bandRows == 1)
+                            return false;
+                        bandRows = std::max(1u, bandRows / 2);
+                    }
+
+                    SDL_assert(plan.m_BandRowsInFootprint == plan.m_BandRows);
+                    SDL_assert(plan.m_BandOffset == 0);
+                    plans.push_back(plan);
+                    firstRow += bandRows;
+                }
+
+                sourceOffset += subresourceBytes;
+            }
+        }
+
+        if (plans.empty())
+            return false;
+
+        std::filesystem::path tempPath = cachePath;
+        tempPath += ".tmp";
+        std::ofstream os(tempPath, std::ios::binary | std::ios::trunc);
+        if (!os.is_open())
+            return false;
+
+        CommittedTextureCacheHeader header{};
+        header.m_Magic = kCommittedTextureCacheMagic;
+        header.m_Version = kCommittedTextureCacheVersion;
+        header.m_SourceWriteTime = sourceWriteTime;
+        header.m_SourceSize = sourceSize;
+        header.m_Width = desc.width;
+        header.m_Height = desc.height;
+        header.m_Depth = desc.depth;
+        header.m_MipLevels = desc.mipLevels;
+        header.m_ArraySize = desc.arraySize;
+        header.m_Format = static_cast<uint32_t>(desc.format);
+        header.m_Dimension = static_cast<uint32_t>(desc.dimension);
+        header.m_BandCount = static_cast<uint32_t>(plans.size());
+        header.m_DataOffset = sizeof(header) + uint64_t(plans.size()) * sizeof(TextureBandRecord);
+
+        std::vector<TextureBandRecord> bands(plans.size());
+        os.seekp(static_cast<std::streamoff>(header.m_DataOffset), std::ios_base::beg);
+        uint64_t fileCursor = header.m_DataOffset;
+        std::vector<uint8_t> rawBand;
+        std::vector<uint8_t> compressedBand;
+        for (size_t i = 0; i < plans.size(); ++i)
+        {
+            const TextureBandPlan& plan = plans[i];
+            rawBand.assign(static_cast<size_t>(plan.m_BandBytes), 0);
+            const uint8_t* sourceBase = sourceBytes + plan.m_SourceOffset;
+            const uint64_t sourceSlicePitch = plan.m_SourceRowPitch * plan.m_SourceRows;
+            uint8_t* destinationBase = rawBand.data() + plan.m_BandOffset;
+            const uint64_t destinationSlicePitch = uint64_t(plan.m_BandRowPitch) * plan.m_BandRowsInFootprint;
+            for (uint32_t depth = 0; depth < plan.m_SourceDepth; ++depth)
+            {
+                for (uint32_t row = 0; row < plan.m_BandRows; ++row)
+                {
+                    memcpy(destinationBase + depth * destinationSlicePitch + row * plan.m_BandRowPitch,
+                        sourceBase + depth * sourceSlicePitch + (plan.m_FirstRow + row) * plan.m_SourceRowPitch,
+                        static_cast<size_t>(plan.m_SourceRowPitch));
+                }
+            }
+
+            if (!DirectStorage::CompressGDeflate(rawBand.data(), rawBand.size(), compressedBand))
+            {
+                os.close();
+                std::error_code removeError;
+                std::filesystem::remove(tempPath, removeError);
+                return false;
+            }
+
+            TextureBandRecord& band = bands[i];
+            band.m_FileOffset = fileCursor;
+            band.m_CompressedSize = static_cast<uint32_t>(compressedBand.size());
+            band.m_UncompressedSize = static_cast<uint32_t>(rawBand.size());
+            band.m_Subresource = plan.m_Subresource;
+            band.m_RegionLeft = plan.m_RegionLeft;
+            band.m_RegionTop = plan.m_RegionTop;
+            band.m_RegionFront = plan.m_RegionFront;
+            band.m_RegionRight = plan.m_RegionRight;
+            band.m_RegionBottom = plan.m_RegionBottom;
+            band.m_RegionBack = plan.m_RegionBack;
+
+            os.write(reinterpret_cast<const char*>(compressedBand.data()),
+                std::streamsize(compressedBand.size()));
+            if (!os.good())
+            {
+                os.close();
+                std::error_code removeError;
+                std::filesystem::remove(tempPath, removeError);
+                return false;
+            }
+            fileCursor += compressedBand.size();
+        }
+
+        os.seekp(0, std::ios_base::beg);
+        os.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        os.write(reinterpret_cast<const char*>(bands.data()),
+            std::streamsize(bands.size() * sizeof(TextureBandRecord)));
+        if (!os.good())
+        {
+            os.close();
+            std::error_code removeError;
+            std::filesystem::remove(tempPath, removeError);
+            return false;
+        }
+        os.close();
+
+        std::error_code ec;
+        std::filesystem::remove(cachePath, ec);
+        ec.clear();
+        std::filesystem::rename(tempPath, cachePath, ec);
+        if (ec)
+        {
+            SDL_Log("[TextureCache] Failed to publish %s: %s", cachePath.string().c_str(), ec.message().c_str());
+            std::filesystem::remove(tempPath, ec);
+            return false;
+        }
+
+        outInfo.m_Path = cachePath;
+        outInfo.m_Bands = std::move(bands);
+        return true;
+    }
+
+    bool EnsureCommittedTextureCache(const std::filesystem::path& sourcePath, const nvrhi::TextureDesc& desc,
+        const void* sourceData, size_t sourceDataSize, GraphicRHI& rhi, CommittedTextureCacheInfo& outInfo)
+    {
+        uint64_t sourceWriteTime = 0;
+        uint64_t sourceSize = 0;
+        if (!GetSourceFileInfo(sourcePath, sourceWriteTime, sourceSize))
+            return false;
+
+        const std::filesystem::path cachePath = GetCommittedTextureCachePath(sourcePath.string());
+        if (TryReadCommittedTextureCache(cachePath, desc, sourceWriteTime, sourceSize, outInfo))
+            return true;
+
+        return CookCommittedTextureCache(cachePath, desc, sourceData, sourceDataSize, rhi,
+            sourceWriteTime, sourceSize, outInfo);
+    }
+}
+
+struct CommittedTextureLoader::Impl
+{
+    struct PreparedTexture
+    {
+        nvrhi::TextureHandle m_Handle;
+        nvrhi::TextureDesc m_Desc;
+        std::unique_ptr<MemoryMappedDataReader> m_SourceData;
+        bool m_bFailed = false;
+    };
+
+    struct PendingBatch
+    {
+        uint32_t m_BatchId = 0;
+        DirectStorage::FileHandle m_File = DirectStorage::kInvalidFile;
+        size_t m_TextureIndex = 0;
+    };
+
+    GraphicRHI& m_Rhi;
+    DirectStorage& m_DirectStorage;
+    nvrhi::ICommandList* m_CommandList = nullptr;
+    std::vector<PreparedTexture> m_Prepared;
+    std::vector<PendingBatch> m_Pending;
+    uint32_t m_TextureCount = 0;
+    uint32_t m_BandCount = 0;
+    uint64_t m_CompressedBytes = 0;
+    uint64_t m_UncompressedBytes = 0;
+    uint64_t m_BeginTicks = 0;
+    bool m_bFinished = false;
+
+    Impl(GraphicRHI& rhi, DirectStorage& directStorage, nvrhi::ICommandList* commandList)
+        : m_Rhi(rhi)
+        , m_DirectStorage(directStorage)
+        , m_CommandList(commandList)
+        , m_BeginTicks(SDL_GetTicks())
+    {
+    }
+
+    bool PollPendingOnce()
+    {
+        bool bAnyDone = false;
+        for (size_t i = 0; i < m_Pending.size(); )
+        {
+            const PendingBatch& pending = m_Pending[i];
+            const DirectStorage::BatchState state = m_DirectStorage.PollBatch(pending.m_BatchId);
+            if (state == DirectStorage::BatchState::Pending)
+            {
+                ++i;
+                continue;
+            }
+            if (state != DirectStorage::BatchState::Completed)
+            {
+                SDL_Log("[TextureCache] DirectStorage texture batch %u failed; falling back to CPU upload",
+                    pending.m_BatchId);
+                m_Prepared[pending.m_TextureIndex].m_bFailed = true;
+            }
+            m_DirectStorage.CloseFile(pending.m_File);
+            m_Pending[i] = m_Pending.back();
+            m_Pending.pop_back();
+            bAnyDone = true;
+        }
+        return bAnyDone;
+    }
+
+    bool SubmitTexture(const std::filesystem::path& cachePath, const nvrhi::TextureDesc& desc,
+        const std::vector<TextureBandRecord>& bands, std::unique_ptr<MemoryMappedDataReader>& ioData,
+        nvrhi::TextureHandle& outTexture)
+    {
+        if (bands.empty() || bands.size() > m_DirectStorage.GetMaxBatchRequests())
+            return false;
+
+        nvrhi::TextureDesc dsDesc = desc;
+        dsDesc.initialState = nvrhi::ResourceStates::Common;
+        dsDesc.keepInitialState = true;
+        nvrhi::TextureHandle texture = m_Rhi.m_NvrhiDevice->createTexture(dsDesc);
+        if (!texture)
+            return false;
+        void* nativeResource = m_Rhi.GetNativeD3D12TextureResource(texture);
+        SDL_assert(nativeResource != nullptr);
+        if (!nativeResource)
+            return false;
+
+        const DirectStorage::FileHandle file = m_DirectStorage.OpenFile(cachePath);
+        if (file == DirectStorage::kInvalidFile)
+            return false;
+
+        std::vector<DirectStorage::TextureRegionRequest> requests;
+        requests.reserve(bands.size());
+        for (const TextureBandRecord& band : bands)
+        {
+            DirectStorage::TextureRegionRequest request;
+            request.m_DestinationResource = nativeResource;
+            request.m_FileOffset = band.m_FileOffset;
+            request.m_CompressedSize = band.m_CompressedSize;
+            request.m_UncompressedSize = band.m_UncompressedSize;
+            request.m_Subresource = band.m_Subresource;
+            request.m_RegionLeft = band.m_RegionLeft;
+            request.m_RegionTop = band.m_RegionTop;
+            request.m_RegionFront = band.m_RegionFront;
+            request.m_RegionRight = band.m_RegionRight;
+            request.m_RegionBottom = band.m_RegionBottom;
+            request.m_RegionBack = band.m_RegionBack;
+            requests.push_back(request);
+        }
+
+        uint32_t batchId = 0;
+        for (;;)
+        {
+            batchId = m_DirectStorage.SubmitTextureBatch(file, requests);
+            if (batchId != 0)
+                break;
+            if (m_Pending.empty())
+            {
+                m_DirectStorage.CloseFile(file);
+                return false;
+            }
+            if (!PollPendingOnce())
+                SDL_Delay(0);
+        }
+
+        PreparedTexture prepared;
+        prepared.m_Handle = texture;
+        prepared.m_Desc = desc;
+        prepared.m_SourceData = std::move(ioData);
+        const size_t textureIndex = m_Prepared.size();
+        m_Prepared.push_back(std::move(prepared));
+        m_Pending.push_back(PendingBatch{ batchId, file, textureIndex });
+        m_TextureCount++;
+        m_BandCount += static_cast<uint32_t>(bands.size());
+        for (const TextureBandRecord& band : bands)
+        {
+            m_CompressedBytes += band.m_CompressedSize;
+            m_UncompressedBytes += band.m_UncompressedSize;
+        }
+        outTexture = texture;
+        return true;
+    }
+
+    void Finish()
+    {
+        if (m_bFinished)
+            return;
+        m_bFinished = true;
+
+        const uint64_t waitBegin = SDL_GetTicks();
+        while (!m_Pending.empty())
+        {
+            if (!PollPendingOnce())
+                SDL_Delay(0);
+        }
+        const uint64_t waitEnd = SDL_GetTicks();
+
+        if (m_CommandList)
+        {
+            for (PreparedTexture& prepared : m_Prepared)
+            {
+                if (prepared.m_bFailed && prepared.m_SourceData)
+                {
+                    UploadTexture(m_CommandList, prepared.m_Handle, prepared.m_Desc,
+                        prepared.m_SourceData->GetData(), prepared.m_SourceData->GetSize());
+                }
+                m_CommandList->setPermanentTextureState(prepared.m_Handle, nvrhi::ResourceStates::ShaderResource);
+            }
+        }
+        if (m_TextureCount > 0)
+        {
+            SDL_Log("[TextureCache] DirectStorage committed load: %u textures in %.1f ms (finish wait %.1f ms)",
+                m_TextureCount, static_cast<double>(waitEnd - m_BeginTicks),
+                static_cast<double>(waitEnd - waitBegin));
+        }
+        m_Prepared.clear();
+    }
+};
+
+CommittedTextureLoader::CommittedTextureLoader(GraphicRHI& rhi, DirectStorage& directStorage, nvrhi::ICommandList* cmd)
+    : m_Impl(std::make_unique<Impl>(rhi, directStorage, cmd))
+{
+}
+
+CommittedTextureLoader::~CommittedTextureLoader()
+{
+    if (m_Impl)
+        m_Impl->Finish();
+}
+
+bool CommittedTextureLoader::TryLoadTexture(std::string_view fullPath, const nvrhi::TextureDesc& desc,
+    std::unique_ptr<MemoryMappedDataReader>& ioData, nvrhi::TextureHandle& outTexture)
+{
+    if (!m_Impl || !m_Impl->m_DirectStorage.IsAvailable() || fullPath.empty())
+        return false;
+
+    const std::filesystem::path sourcePath{ std::string(fullPath) };
+    CommittedTextureCacheInfo cacheInfo;
+    const void* sourceData = ioData ? ioData->GetData() : nullptr;
+    const size_t sourceDataSize = ioData ? ioData->GetSize() : 0;
+    if (!EnsureCommittedTextureCache(sourcePath, desc, sourceData, sourceDataSize, m_Impl->m_Rhi, cacheInfo))
+    {
+        SDL_Log("[TextureCache] Prepare failed for %s", fullPath.data());
+        return false;
+    }
+
+    if (!m_Impl->SubmitTexture(cacheInfo.m_Path, desc, cacheInfo.m_Bands, ioData, outTexture))
+    {
+        SDL_Log("[TextureCache] DirectStorage submit failed for %s (%u bands)", fullPath.data(),
+            static_cast<uint32_t>(cacheInfo.m_Bands.size()));
+        return false;
+    }
+    return true;
+}
+
+void CommittedTextureLoader::Finish()
+{
+    if (m_Impl)
+        m_Impl->Finish();
+}
+
+uint32_t CommittedTextureLoader::GetTextureCount() const
+{
+    return m_Impl ? m_Impl->m_TextureCount : 0;
+}
+
+uint32_t CommittedTextureLoader::GetBandCount() const
+{
+    return m_Impl ? m_Impl->m_BandCount : 0;
+}
+
+uint64_t CommittedTextureLoader::GetCompressedBytes() const
+{
+    return m_Impl ? m_Impl->m_CompressedBytes : 0;
+}
+
+uint64_t CommittedTextureLoader::GetUncompressedBytes() const
+{
+    return m_Impl ? m_Impl->m_UncompressedBytes : 0;
 }

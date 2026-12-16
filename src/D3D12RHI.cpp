@@ -6,6 +6,7 @@
 #include <directx/d3dx12_check_feature_support.h>
 #include <nvrhi/d3d12.h>
 #include <SDL3/SDL_video.h>  // SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN
+#include "../external/nvrhi/src/common/dxgi-format.h"
 
 #include "GraphicRHI.h"
 #include "Config.h"
@@ -73,6 +74,76 @@ public:
         if (FAILED(hr))
             SDL_LOG_ASSERT_FAIL("ID3D12CommandQueue::Wait failed", "[D3D12RHI] Queue Wait failed: 0x%08X",
                                 static_cast<uint32_t>(hr));
+    }
+
+    bool GetTextureCopyableFootprints(const nvrhi::TextureDesc& desc,
+        uint32_t firstSubresource, uint32_t numSubresources,
+        std::vector<TextureCopyFootprint>& outFootprints, uint64_t& outTotalBytes) override
+    {
+        SDL_assert(m_Device != nullptr);
+        if (!m_Device || numSubresources == 0 || desc.format == nvrhi::Format::UNKNOWN)
+            return false;
+
+        D3D12_RESOURCE_DESC resourceDesc{};
+        switch (desc.dimension)
+        {
+        case nvrhi::TextureDimension::Texture1D:
+        case nvrhi::TextureDimension::Texture1DArray:
+            resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+            resourceDesc.DepthOrArraySize = static_cast<UINT16>(desc.arraySize);
+            break;
+        case nvrhi::TextureDimension::Texture3D:
+            resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            resourceDesc.DepthOrArraySize = static_cast<UINT16>(desc.depth);
+            break;
+        case nvrhi::TextureDimension::Texture2D:
+        case nvrhi::TextureDimension::Texture2DArray:
+        case nvrhi::TextureDimension::TextureCube:
+        case nvrhi::TextureDimension::TextureCubeArray:
+            resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            resourceDesc.DepthOrArraySize = static_cast<UINT16>(desc.arraySize);
+            break;
+        default:
+            return false;
+        }
+
+        const nvrhi::DxgiFormatMapping& formatMapping = nvrhi::getDxgiFormatMapping(desc.format);
+        // Copyable footprints need the concrete typed resource format, matching the descriptor nvrhi
+        // creates for the texture; the typeless resourceFormat is rejected by GetCopyableFootprints.
+        const DXGI_FORMAT resourceFormat = formatMapping.rtvFormat != DXGI_FORMAT_UNKNOWN
+            ? formatMapping.rtvFormat : formatMapping.resourceFormat;
+        if (resourceFormat == DXGI_FORMAT_UNKNOWN)
+            return false;
+
+        resourceDesc.Width = desc.width;
+        resourceDesc.Height = desc.dimension == nvrhi::TextureDimension::Texture1D ||
+            desc.dimension == nvrhi::TextureDimension::Texture1DArray ? 1 : desc.height;
+        resourceDesc.MipLevels = static_cast<UINT16>(desc.mipLevels);
+        resourceDesc.Format = resourceFormat;
+        resourceDesc.SampleDesc.Count = 1;
+        resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(numSubresources);
+        std::vector<UINT> numRows(numSubresources);
+        std::vector<UINT64> rowSizes(numSubresources);
+        UINT64 totalBytes = 0;
+        m_Device->GetCopyableFootprints(&resourceDesc, firstSubresource, numSubresources, 0,
+            layouts.data(), numRows.data(), rowSizes.data(), &totalBytes);
+
+        outFootprints.resize(numSubresources);
+        for (uint32_t i = 0; i < numSubresources; ++i)
+        {
+            TextureCopyFootprint& out = outFootprints[i];
+            out.m_Offset = layouts[i].Offset;
+            out.m_RowSize = rowSizes[i];
+            out.m_RowPitch = layouts[i].Footprint.RowPitch;
+            out.m_NumRows = numRows[i];
+            out.m_Width = layouts[i].Footprint.Width;
+            out.m_Height = layouts[i].Footprint.Height;
+            out.m_Depth = layouts[i].Footprint.Depth;
+        }
+        outTotalBytes = totalBytes;
+        return true;
     }
 
     void Initialize(SDL_Window* window) override

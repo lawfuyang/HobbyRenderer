@@ -5,6 +5,17 @@ public:
     void message(nvrhi::MessageSeverity severity, const char* messageText) override;
 };
 
+struct TextureCopyFootprint
+{
+    uint64_t m_Offset = 0;
+    uint64_t m_RowSize = 0;
+    uint32_t m_RowPitch = 0;
+    uint32_t m_NumRows = 0;
+    uint32_t m_Width = 0;
+    uint32_t m_Height = 0;
+    uint32_t m_Depth = 0;
+};
+
 class GraphicRHI
 {
 public:
@@ -37,6 +48,19 @@ public:
     // Queue-level fence ordering used by DirectStorage (raw D3D12 stays in D3D12RHI.cpp).
     virtual void QueueSignalNativeFence(void* nativeFence, uint64_t value) = 0;
     virtual void QueueWaitNativeFence(void* nativeFence, uint64_t value) = 0;
+
+    // Native texture resource pointer for DirectStorage destination requests.
+    void* GetNativeD3D12TextureResource(const nvrhi::TextureHandle& texture) const
+    {
+        if (!texture)
+            return nullptr;
+        return texture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource).pointer;
+    }
+
+    // D3D12 copyable-footprint layout for a texture subresource range; used by the committed texture cook.
+    virtual bool GetTextureCopyableFootprints(const nvrhi::TextureDesc& desc,
+        uint32_t firstSubresource, uint32_t numSubresources,
+        std::vector<TextureCopyFootprint>& outFootprints, uint64_t& outTotalBytes) = 0;
 
     virtual void Initialize(SDL_Window* window) = 0;
     // Releases the device and every object the RHI owns. Called from ~D3D12GraphicRHI, i.e. when

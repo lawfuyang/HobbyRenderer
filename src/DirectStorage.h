@@ -17,6 +17,21 @@ public:
         uint64_t m_DestinationOffset = 0;
     };
 
+    struct TextureRegionRequest
+    {
+        void* m_DestinationResource = nullptr;
+        uint64_t m_FileOffset = 0;
+        uint32_t m_CompressedSize = 0;
+        uint32_t m_UncompressedSize = 0;
+        uint32_t m_Subresource = 0;
+        uint32_t m_RegionLeft = 0;
+        uint32_t m_RegionTop = 0;
+        uint32_t m_RegionFront = 0;
+        uint32_t m_RegionRight = 0;
+        uint32_t m_RegionBottom = 0;
+        uint32_t m_RegionBack = 0;
+    };
+
     enum class BatchState : uint32_t
     {
         Pending,
@@ -51,6 +66,9 @@ public:
     // Returns a batch handle, or 0 when no batch slot is free or submission failed.
     uint32_t SubmitBufferBatch(FileHandle file, void* destinationResource,
                                std::span<const BufferRequest> requests);
+
+    // Submits one batch of GDeflate-compressed file ranges into regions of one destination texture.
+    uint32_t SubmitTextureBatch(FileHandle file, std::span<const TextureRegionRequest> requests);
 
     // Polls a batch. A Completed batch has also ordered the graphics queue after the DirectStorage
     // completion fence, and both Completed and Failed release the batch slot.
