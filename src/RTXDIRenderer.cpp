@@ -1325,7 +1325,9 @@ public:
             renderGraph.DeclarePersistentBuffer(bd, m_RG_RISBuffer);
         }
 
-        // ---- Light reservoir buffer (transient) --------------------------------
+        // ---- Light reservoir buffer (persistent) -------------------------------
+        // Temporal resampling reads the previous frame's reservoir from this buffer, so its contents
+        // must survive the rest of the frame and the next frame's aliasing.
         {
             RTXDI_ReservoirBufferParameters rbp = m_Context->GetReservoirBufferParameters();
             const uint32_t totalReservoirs = rbp.reservoirArrayPitch * rtxdi::c_NumReSTIRDIReservoirBuffers;
@@ -1336,7 +1338,7 @@ public:
             bd.m_NvrhiDesc.canHaveUAVs = true;
             bd.m_NvrhiDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
             bd.m_NvrhiDesc.debugName = "RTXDI_LightReservoirBuffer";
-            renderGraph.DeclareBuffer(bd, g_RG_RTXDILightReservoirBuffer);
+            renderGraph.DeclarePersistentBuffer(bd, g_RG_RTXDILightReservoirBuffer);
         }
 
         // ---- Compact light data buffer --------------------------------

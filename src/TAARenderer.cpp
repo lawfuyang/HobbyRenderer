@@ -203,8 +203,15 @@ public:
         nvrhi::TextureHandle depthTex    = renderGraph.GetTexture(g_RG_DepthTexture,         RGResourceAccessMode::Read);
         nvrhi::TextureHandle exposureTex = renderGraph.GetTexture(g_RG_ExposureTexture,      RGResourceAccessMode::Read);
 
-        // Transition output to UAV state for FSR3
-        commandList->setTextureState(outputTex, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        // FSR3 records its own D3D12 dispatches directly against the raw resources, bypassing nvrhi's
+        // automatic barrier tracking. Put every input in the layout the provider expects before the
+        // dispatch; the depth SRV is sampled through a shader-resource layout, not the DepthWrite state
+        // the base pass left it in.
+        commandList->setTextureState(colorTex,    nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        commandList->setTextureState(motionTex,   nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        commandList->setTextureState(depthTex,    nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        commandList->setTextureState(exposureTex, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        commandList->setTextureState(outputTex,   nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
         commandList->commitBarriers();
 
         // Get native D3D12 resources
